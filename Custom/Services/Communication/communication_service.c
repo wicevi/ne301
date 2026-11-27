@@ -229,6 +229,35 @@ static communication_type_t comm_nvs_to_comm_type(uint32_t raw)
     return (communication_type_t)raw;
 }
 
+#if NETIF_WIFI_HALOW_IS_ENABLE
+/**
+ * @brief Probe HaLow once its init was suppressed at boot: PoE takes
+ *        priority over it (shared EXTI15), and the 4G-first mode defers it
+ *        until the modem fails. Guarded by the HaLow macro alone, like its
+ *        callers: the PoE failure path reaches it in builds without 4G.
+ */
+static aicam_result_t comm_start_halow_init_fallback(const char *reason)
+{
+    if (!g_communication_service.config.auto_start_halow ||
+        !g_communication_service.halow_available ||
+        g_communication_service.halow_init_started) {
+        return AICAM_OK;
+    }
+
+    g_communication_service.halow_init_started = AICAM_TRUE;
+    LOG_SVC_INFO("%s", reason);
+    aicam_result_t halow_result = netif_init_manager_init_async(NETIF_NAME_WIFI_HALOW);
+    if (halow_result != AICAM_OK) {
+        LOG_SVC_WARN("Failed to start HaLow initialization: %d", halow_result);
+        g_communication_service.halow_init_started = AICAM_FALSE;
+        g_communication_service.halow_ready = AICAM_TRUE;
+        g_communication_service.halow_initialized = AICAM_FALSE;
+        g_communication_service.halow_available = AICAM_FALSE;
+    }
+    return halow_result;
+}
+#endif
+
 #if NETIF_4G_CAT1_IS_ENABLE
 static void comm_reload_preferred_type_from_nvs(void)
 {
@@ -268,27 +297,6 @@ static aicam_bool_t comm_prefers_cellular_over_halow_init(void)
     }
 
     return AICAM_FALSE;
-}
-
-static aicam_result_t comm_start_halow_init_fallback(const char *reason)
-{
-    if (!g_communication_service.config.auto_start_halow ||
-        !g_communication_service.halow_available ||
-        g_communication_service.halow_init_started) {
-        return AICAM_OK;
-    }
-
-    g_communication_service.halow_init_started = AICAM_TRUE;
-    LOG_SVC_INFO("%s", reason);
-    aicam_result_t halow_result = netif_init_manager_init_async(NETIF_NAME_WIFI_HALOW);
-    if (halow_result != AICAM_OK) {
-        LOG_SVC_WARN("Failed to start HaLow initialization: %d", halow_result);
-        g_communication_service.halow_init_started = AICAM_FALSE;
-        g_communication_service.halow_ready = AICAM_TRUE;
-        g_communication_service.halow_initialized = AICAM_FALSE;
-        g_communication_service.halow_available = AICAM_FALSE;
-    }
-    return halow_result;
 }
 #endif
 
