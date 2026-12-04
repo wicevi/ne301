@@ -1492,6 +1492,61 @@ void nm_print_netif_info(const char *if_name, netif_info_t *netif_info)
     if (if_name != NULL) hal_mem_free(netif_info);
 }
 
+/* ==================== IPv4 static address helpers ==================== */
+
+int nm_ipv4_usable_host(uint32_t ip_h, uint32_t mask_h)
+{
+    uint32_t inv;
+    uint32_t host;
+    uint32_t net;
+
+    if (mask_h == 0U) {
+        return 0;
+    }
+    inv = ~mask_h;
+    /* Contiguous mask: ~mask is (1<<n)-1, so (~mask)+1 is a single bit. */
+    if (((inv + 1U) & inv) != 0U) {
+        return 0;
+    }
+    host = ip_h & inv;
+    net = ip_h & mask_h;
+    /* Reject network prefix 0, network address, and directed broadcast. */
+    return (net != 0U && host != 0U && host != inv) ? 1 : 0;
+}
+
+static uint32_t nm_octets_to_host(const uint8_t o[4])
+{
+    return ((uint32_t)o[0] << 24) | ((uint32_t)o[1] << 16) |
+           ((uint32_t)o[2] << 8) | (uint32_t)o[3];
+}
+
+int nm_ipv4_static_config_valid(const uint8_t ip[4], const uint8_t mask[4],
+                                const uint8_t gw[4])
+{
+    uint32_t ip_h;
+    uint32_t mask_h;
+    uint32_t gw_h;
+
+    if (ip == NULL || mask == NULL) {
+        return 0;
+    }
+    ip_h = nm_octets_to_host(ip);
+    mask_h = nm_octets_to_host(mask);
+    if (!nm_ipv4_usable_host(ip_h, mask_h)) {
+        return 0;
+    }
+    if (gw != NULL) {
+        gw_h = nm_octets_to_host(gw);
+        if (!nm_ipv4_usable_host(gw_h, mask_h)) {
+            return 0;
+        }
+        if ((ip_h & mask_h) != (gw_h & mask_h)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* ==================== hotspot (AP) address plan ==================== */
 
 /*
@@ -1507,8 +1562,7 @@ void nm_print_netif_info(const char *if_name, netif_info_t *netif_info)
 int nm_wifi_ap_addr_valid(const char *ip_str, const char *mask_str)
 {
     ip4_addr_t ip, mask;
-    uint32_t h_mask, h_ip, inv, host;
-    int contiguous, pool_ok;
+    uint32_t h_mask, h_ip;
 
     if (ip_str == NULL || mask_str == NULL) return 0;
     if (ip_str[0] == '\0' || mask_str[0] == '\0') return 0;
@@ -1516,12 +1570,11 @@ int nm_wifi_ap_addr_valid(const char *ip_str, const char *mask_str)
 
     h_mask = lwip_ntohl(mask.addr);
     h_ip = lwip_ntohl(ip.addr);
-    inv = ~h_mask;
-    contiguous = ((inv + 1) & inv) == 0;
     /* /25 and longer would cut the fixed 100..250 pool out of the subnet */
-    pool_ok = (h_mask & 0xFFU) == 0;
-    host = h_ip & inv;
-    return (h_mask != 0 && contiguous && pool_ok && host != 0 && host != inv) ? 1 : 0;
+    if ((h_mask & 0xFFU) != 0U) {
+        return 0;
+    }
+    return nm_ipv4_usable_host(h_ip, h_mask);
 }
 
 int nm_wifi_ap_addr_plan(ip4_addr_t *ip_out, ip4_addr_t *mask_out,

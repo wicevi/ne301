@@ -17,7 +17,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { Input } from '@/components/ui/input';
 import WifiReloadMask from '@/components/wifi-reload-mask';
 import { sleep, retryFetch } from '@/utils';
-import { isValidPoeIp } from '@/utils/verify';
+import { isValidStaticIpv4Config } from '@/utils/verify';
 import { toast } from 'sonner';
 import systemSettings from '@/services/api/systemSettings';
 import { useLanguage } from '@/hooks/useLanguageProvider';
@@ -418,7 +418,7 @@ export default function HalowNetworkPage() {
         if (ipConfig.ip_mode !== 'static') {
             return true;
         }
-        if (!isValidPoeIp(ipConfig.ip_address) || !isValidPoeIp(ipConfig.netmask) || !isValidPoeIp(ipConfig.gateway)) {
+        if (!isValidStaticIpv4Config(ipConfig.ip_address, ipConfig.netmask, ipConfig.gateway)) {
             toast.error(i18n._('errors.poe.parameter_configuration_error'));
             return false;
         }

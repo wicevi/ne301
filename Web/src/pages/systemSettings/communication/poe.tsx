@@ -10,7 +10,13 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/d
 import systemSettings from '@/services/api/systemSettings';
 import { toast } from 'sonner';
 import SvgIcon from "@/components/svg-icon";
-import { isValidPoeIp, isValidHostname } from "@/utils/verify";
+import {
+    isValidPoeIp,
+    isValidHostname,
+    isValidNetmask,
+    isUsableHostIp,
+    isSameSubnet,
+} from "@/utils/verify";
 import { useCommunicationData } from '@/store/communicationData';
 
 type PoeConfig = {
@@ -135,23 +141,31 @@ export default function PoeNetworkPage() {
     const validatePoeConfigParams = () => {
         let isValid = true;
         const { ip_address, netmask, gateway, dns_primary, dns_secondary, hostname } = poeConfig;
-        if (ip_address && !isValidPoeIp(ip_address)) {
-            setErrors(prev => ({ ...prev, ip_address: { error: true, message: 'sys.system_management.format_error' } }));
-            isValid = false;
-        } else if (ip_address) {
-            setErrors(prev => ({ ...prev, ip_address: { error: false, message: '' } }));
-        }
-        if (netmask && !isValidPoeIp(netmask)) {
+        const maskOk = !netmask || isValidNetmask(netmask);
+        if (netmask && !maskOk) {
             setErrors(prev => ({ ...prev, netmask: { error: true, message: 'sys.system_management.format_error' } }));
             isValid = false;
         } else if (netmask) {
             setErrors(prev => ({ ...prev, netmask: { error: false, message: '' } }));
         }
-        if (gateway && !isValidPoeIp(gateway)) {
-            setErrors(prev => ({ ...prev, gateway: { error: true, message: 'sys.system_management.format_error' } }));
+        if (ip_address && (!(maskOk && netmask) ? !isValidPoeIp(ip_address) : !isUsableHostIp(ip_address, netmask))) {
+            setErrors(prev => ({ ...prev, ip_address: { error: true, message: 'sys.system_management.format_error' } }));
             isValid = false;
-        } else if (gateway) {
-            setErrors(prev => ({ ...prev, gateway: { error: false, message: '' } }));
+        } else if (ip_address) {
+            setErrors(prev => ({ ...prev, ip_address: { error: false, message: '' } }));
+        }
+        if (gateway) {
+            const gwFormatOk = isValidPoeIp(gateway);
+            const gwHostOk = maskOk && netmask ? isUsableHostIp(gateway, netmask) : gwFormatOk;
+            const gwSubnetOk = maskOk && netmask && ip_address && isValidPoeIp(ip_address)
+                ? isSameSubnet(ip_address, gateway, netmask)
+                : true;
+            if (!gwHostOk || !gwSubnetOk) {
+                setErrors(prev => ({ ...prev, gateway: { error: true, message: 'sys.system_management.format_error' } }));
+                isValid = false;
+            } else {
+                setErrors(prev => ({ ...prev, gateway: { error: false, message: '' } }));
+            }
         }
         if (dns_primary && !isValidHostname(dns_primary)) {
             setErrors(prev => ({ ...prev, dns_primary: { error: true, message: 'sys.system_management.format_error' } }));

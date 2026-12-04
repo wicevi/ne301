@@ -495,7 +495,7 @@
       "usb_ip_label": "Device IP",
       "usb_netmask_label": "Netmask",
       "usb_ip_hint": "The computer leases device-IP + 1 (device acts as router and DNS)",
-      "usb_ip_invalid": "Invalid IP or netmask",
+      "usb_ip_invalid": "Invalid IP or netmask (mask must be contiguous; IP cannot be network/broadcast)",
       "usb_apply": "Apply",
       "usb_apply_ok": "USB network configuration applied",
       "usb_apply_failed": "Failed to apply USB network configuration, please check and retry",

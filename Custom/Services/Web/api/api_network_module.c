@@ -2386,6 +2386,14 @@ aicam_result_t network_halow_ip_handler(http_handler_context_t *ctx)
                     return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
                                               "Static mode requires valid ip_address, netmask and gateway");
                 }
+                if (!nm_ipv4_static_config_valid(sys_net.halow_ip_addr,
+                                                sys_net.halow_netmask,
+                                                sys_net.halow_gateway)) {
+                    cJSON_Delete(request_json);
+                    cJSON_Delete(response_json);
+                    return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                              "Static IP requires contiguous netmask and usable host/gateway");
+                }
                 memcpy(ip, sys_net.halow_ip_addr, sizeof(ip));
                 memcpy(mask, sys_net.halow_netmask, sizeof(mask));
                 memcpy(gw, sys_net.halow_gateway, sizeof(gw));
@@ -4024,7 +4032,29 @@ aicam_result_t network_poe_config_handler(http_handler_context_t *ctx) {
         }
         
         cJSON_Delete(request_json);
-        
+
+        /* Static mode: reject discontinuous masks and network/broadcast hosts
+         * before persisting (same rules as communication_poe_validate_static_config). */
+        if (poe_cfg.ip_mode == POE_IP_MODE_STATIC) {
+            poe_static_config_t static_cfg;
+            char error_msg[128] = {0};
+
+            memset(&static_cfg, 0, sizeof(static_cfg));
+            memcpy(static_cfg.ip_addr, poe_cfg.ip_addr, sizeof(static_cfg.ip_addr));
+            memcpy(static_cfg.netmask, poe_cfg.netmask, sizeof(static_cfg.netmask));
+            memcpy(static_cfg.gateway, poe_cfg.gateway, sizeof(static_cfg.gateway));
+            memcpy(static_cfg.dns_primary, poe_cfg.dns_primary, sizeof(static_cfg.dns_primary));
+            memcpy(static_cfg.dns_secondary, poe_cfg.dns_secondary, sizeof(static_cfg.dns_secondary));
+            strncpy(static_cfg.hostname, poe_cfg.hostname, sizeof(static_cfg.hostname) - 1);
+
+            if (communication_poe_validate_static_config(&static_cfg, error_msg,
+                                                         sizeof(error_msg)) != AICAM_OK) {
+                cJSON_Delete(response_json);
+                return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                          error_msg[0] ? error_msg : "Invalid static IP configuration");
+            }
+        }
+
         // Save configuration
         aicam_result_t result = json_config_set_poe_config(&poe_cfg);
         if (result != AICAM_OK) {

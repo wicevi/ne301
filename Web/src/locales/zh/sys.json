@@ -494,7 +494,7 @@
       "usb_ip_label": "设备 IP",
       "usb_netmask_label": "子网掩码",
       "usb_ip_hint": "电脑将获取 设备IP+1 的地址（设备作为网关和 DNS）",
-      "usb_ip_invalid": "IP 或子网掩码格式不正确",
+      "usb_ip_invalid": "IP 或子网掩码无效（掩码须连续，且不能为网络/广播地址）",
       "usb_apply": "应用",
       "usb_apply_ok": "USB 网络配置已应用",
       "usb_apply_failed": "USB 网络配置应用失败，请检查后重试",

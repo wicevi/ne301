@@ -19,9 +19,7 @@ import { retryFetch } from '@/utils';
 import { useAuthStore } from '@/store/auth';
 import NtpSettings from './ntp-settings';
 import UsbSettings from './usb';
-
-const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
-const octetsOk = (s: string) => IPV4_RE.test(s) && s.split('.').every((o) => Number(o) <= 255);
+import { isValidWifiApAddr } from '@/utils/verify';
 
 export default function DevicePassword({ setCurrentPage }: { setCurrentPage: (page: string | null) => void }) {
     const { i18n } = useLingui();
@@ -235,7 +233,7 @@ export default function DevicePassword({ setCurrentPage }: { setCurrentPage: (pa
         return isValidatePassword(password, customValidateCbs);
     }
     const handleConfirmWifiPasswordChange = () => {
-        if (!octetsOk(wifiParams.ip_address) || !octetsOk(wifiParams.netmask)) {
+        if (!isValidWifiApAddr(wifiParams.ip_address, wifiParams.netmask)) {
             setErrorWifiIp(true);
             return;
         }

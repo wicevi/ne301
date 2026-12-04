@@ -5186,50 +5186,57 @@ aicam_result_t communication_poe_validate_static_config(const poe_static_config_
                                                         size_t error_msg_size)
 {
 #if NETIF_ETH_WAN_IS_ENABLE
+    uint32_t mask;
+    uint32_t ip;
+    uint32_t gw;
+    uint32_t inv;
+
     if (!config) {
         return AICAM_ERROR_INVALID_PARAM;
     }
-    
-    // Validate IP address (not 0.0.0.0 or 255.255.255.255)
-    if ((config->ip_addr[0] == 0 && config->ip_addr[1] == 0 && 
-         config->ip_addr[2] == 0 && config->ip_addr[3] == 0) ||
-        (config->ip_addr[0] == 255 && config->ip_addr[1] == 255 &&
-         config->ip_addr[2] == 255 && config->ip_addr[3] == 255)) {
-        if (error_msg && error_msg_size > 0) {
-            snprintf(error_msg, error_msg_size, "Invalid IP address");
-        }
-        return AICAM_ERROR_INVALID_PARAM;
-    }
-    
-    // Validate subnet mask
-    uint32_t mask = ((uint32_t)config->netmask[0] << 24) | 
-                   ((uint32_t)config->netmask[1] << 16) |
-                   ((uint32_t)config->netmask[2] << 8) | 
-                   config->netmask[3];
-    if (mask == 0) {
+
+    mask = ((uint32_t)config->netmask[0] << 24) |
+           ((uint32_t)config->netmask[1] << 16) |
+           ((uint32_t)config->netmask[2] << 8) |
+           (uint32_t)config->netmask[3];
+    inv = ~mask;
+    /* Contiguous non-zero mask (leading 1s then 0s). */
+    if (mask == 0U || ((inv + 1U) & inv) != 0U) {
         if (error_msg && error_msg_size > 0) {
             snprintf(error_msg, error_msg_size, "Invalid subnet mask");
         }
         return AICAM_ERROR_INVALID_PARAM;
     }
-    
-    // Validate gateway is in same subnet
-    uint32_t ip = ((uint32_t)config->ip_addr[0] << 24) | 
-                 ((uint32_t)config->ip_addr[1] << 16) |
-                 ((uint32_t)config->ip_addr[2] << 8) | 
-                 config->ip_addr[3];
-    uint32_t gw = ((uint32_t)config->gateway[0] << 24) | 
-                 ((uint32_t)config->gateway[1] << 16) |
-                 ((uint32_t)config->gateway[2] << 8) | 
-                 config->gateway[3];
-    
+
+    ip = ((uint32_t)config->ip_addr[0] << 24) |
+         ((uint32_t)config->ip_addr[1] << 16) |
+         ((uint32_t)config->ip_addr[2] << 8) |
+         (uint32_t)config->ip_addr[3];
+    if (!nm_ipv4_usable_host(ip, mask)) {
+        if (error_msg && error_msg_size > 0) {
+            snprintf(error_msg, error_msg_size, "Invalid IP address");
+        }
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+
+    gw = ((uint32_t)config->gateway[0] << 24) |
+         ((uint32_t)config->gateway[1] << 16) |
+         ((uint32_t)config->gateway[2] << 8) |
+         (uint32_t)config->gateway[3];
+    if (!nm_ipv4_usable_host(gw, mask)) {
+        if (error_msg && error_msg_size > 0) {
+            snprintf(error_msg, error_msg_size, "Invalid gateway address");
+        }
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+
     if ((ip & mask) != (gw & mask)) {
         if (error_msg && error_msg_size > 0) {
             snprintf(error_msg, error_msg_size, "Gateway not in same subnet");
         }
         return AICAM_ERROR_INVALID_PARAM;
     }
-    
+
     return AICAM_OK;
 #else
     return AICAM_ERROR_UNAVAILABLE;

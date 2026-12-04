@@ -661,8 +661,7 @@ static void usb_dev_addr_from_config(ip4_addr_t *ip, ip4_addr_t *mask,
         uint32_t host = h_ip & hosts;
         uint32_t net = h_ip & h_mask;
 
-        if (h_mask != 0 && ((hosts + 1) & hosts) == 0 &&
-            net != 0 && host != 0 && host != hosts) {
+        if (nm_ipv4_usable_host(h_ip, h_mask)) {
             /* client = host + 1, or host - 1 when that would be broadcast
              * (compare against the host-bit set, not the subnet mask). */
             uint32_t chost = (host + 1 > hosts) ? (host - 1) : (host + 1);
@@ -696,18 +695,7 @@ int usb_cherry_device_ip_config_valid(const char *ip, const char *netmask)
     ip4_addr_t a, m;
     if (ip == NULL || netmask == NULL) return 0;
     if (ip4addr_aton(ip, &a) == 0 || ip4addr_aton(netmask, &m) == 0) return 0;
-    uint32_t h_mask = lwip_ntohl(m.addr);
-    uint32_t h_ip = lwip_ntohl(a.addr);
-    uint32_t hosts = ~h_mask;              /* all host bits */
-    uint32_t host = h_ip & hosts;
-    uint32_t net = h_ip & h_mask;
-    /* mask must be non-zero and contiguous (leading ones then zeros):
-     * ~mask + 1 has a single bit set only for contiguous masks. */
-    uint32_t inv = ~h_mask;
-    int contiguous = ((inv + 1) & inv) == 0;
-    /* reject zero mask, network address (host==0) and directed broadcast
-     * (host==all host bits — compare against ~mask, NOT the mask itself). */
-    return (h_mask != 0 && contiguous && net != 0 && host != 0 && host != hosts) ? 1 : 0;
+    return nm_ipv4_usable_host(lwip_ntohl(a.addr), lwip_ntohl(m.addr));
 }
 
 static int rndis_dev_netif_start(void)

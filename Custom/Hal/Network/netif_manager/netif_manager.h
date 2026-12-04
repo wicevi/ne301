@@ -430,6 +430,21 @@ int nm_get_netif_cfg(const char *if_name, netif_config_t *netif_cfg);
 /// @return Error code
 int nm_set_netif_cfg(const char *if_name, netif_config_t *netif_cfg);
 
+/// @brief Check whether @p ip_h is a usable host under @p mask_h
+///        (both host byte order).
+///        Rejects: zero mask, discontinuous mask (must be contiguous
+///        leading 1s then 0s), zero network prefix, network address
+///        (host bits all 0), and directed broadcast (host bits all 1).
+/// @return 1 usable, 0 invalid
+int nm_ipv4_usable_host(uint32_t ip_h, uint32_t mask_h);
+
+/// @brief Validate a static IPv4 IP/mask[/gateway] triplet (octet arrays).
+///        IP must pass nm_ipv4_usable_host. When @p gw is non-NULL it must
+///        also be a usable host under the same mask and share the subnet.
+/// @return 1 valid, 0 invalid
+int nm_ipv4_static_config_valid(const uint8_t ip[4], const uint8_t mask[4],
+                                const uint8_t gw[4]);
+
 /// @brief Validate a hotspot (AP) address plan as stored in the network
 ///        service config (dotted-quad strings).
 ///        Requirements: both parse; netmask non-zero, contiguous and no

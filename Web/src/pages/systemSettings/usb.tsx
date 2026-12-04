@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/dialog';
 import { toast } from 'sonner';
 import systemSettings from '@/services/api/systemSettings';
+import { isUsableHostIp } from '@/utils/verify';
 
 interface UsbStatus {
     enabled: boolean;
@@ -21,10 +22,6 @@ interface UsbStatus {
     ip: string;
     netmask: string;
 }
-
-const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
-
-const octetsOk = (s: string) => IPV4_RE.test(s) && s.split('.').every((o) => Number(o) <= 255);
 
 /** USB section embedded in the "Device Configuration" page (device-password.tsx):
  *  master switch for the USB device (CDC console + RNDIS NIC) and the RNDIS
@@ -198,7 +195,7 @@ export default function UsbSettings() {
 
     const saveAddress = async () => {
         if (!status || saving || !addressDirty()) return;
-        if (!followAp && (!octetsOk(ip) || !octetsOk(netmask))) {
+        if (!followAp && !isUsableHostIp(ip, netmask)) {
             setIpError(i18n._('sys.system_management.usb_ip_invalid'));
             return;
         }
