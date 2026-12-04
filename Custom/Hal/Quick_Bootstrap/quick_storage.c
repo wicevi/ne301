@@ -674,9 +674,16 @@ int quick_storage_read_day_night_config(day_night_config_t *config)
     *config = default_config.device_service.day_night_config;
 
     int32_t v32 = 0;
-    if (qs_nvs_read_int32(NVS_KEY_DN_SOURCE, &v32) == AICAM_OK &&
-        v32 >= 0 && v32 <= (int32_t)DAY_NIGHT_SOURCE_ISP_STATS) {
-        config->auto_source = (day_night_source_t)v32;
+    if (qs_nvs_read_int32(NVS_KEY_DN_SOURCE, &v32) == AICAM_OK && v32 >= 0) {
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        if (v32 <= (int32_t)DAY_NIGHT_SOURCE_MAX)
+            config->auto_source = (day_night_source_t)v32;
+#else
+        if (v32 == (int32_t)DAY_NIGHT_SOURCE_ISP_STATS_LEGACY)
+            config->auto_source = DAY_NIGHT_SOURCE_LIGHT_SENSOR;
+        else if (v32 <= (int32_t)DAY_NIGHT_SOURCE_MAX)
+            config->auto_source = (day_night_source_t)v32;
+#endif
     }
     if (qs_nvs_read_int32(NVS_KEY_DN_TIME_S_H, &v32) == AICAM_OK) config->time_start_hour = (uint32_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_TIME_S_M, &v32) == AICAM_OK) config->time_start_minute = (uint32_t)v32;
@@ -684,6 +691,7 @@ int quick_storage_read_day_night_config(day_night_config_t *config)
     if (qs_nvs_read_int32(NVS_KEY_DN_TIME_E_M, &v32) == AICAM_OK) config->time_end_minute = (uint32_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_LS_NIGHT_TH, &v32) == AICAM_OK) config->light_sensor_night_threshold = (uint8_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_LS_DAY_TH, &v32) == AICAM_OK) config->light_sensor_day_threshold = (uint8_t)v32;
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
     if (qs_nvs_read_int32(NVS_KEY_DN_ISP_NIGHT_LUX, &v32) == AICAM_OK) config->isp_night_enter_lux = (uint32_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_ISP_DAY_LUX, &v32) == AICAM_OK) config->isp_day_enter_lux = (uint32_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_ISP_NIGHT_EXPO, &v32) == AICAM_OK) config->isp_night_enter_exposure_us = (uint32_t)v32;
@@ -694,6 +702,7 @@ int quick_storage_read_day_night_config(day_night_config_t *config)
     if (qs_nvs_read_int32(NVS_KEY_DN_ISP_DAY_AVGL, &v32) == AICAM_OK) config->isp_day_enter_avgl = (uint8_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_ISP_EMA_NUM, &v32) == AICAM_OK) config->isp_ema_alpha_num = (uint8_t)v32;
     if (qs_nvs_read_int32(NVS_KEY_DN_ISP_EMA_DEN, &v32) == AICAM_OK) config->isp_ema_alpha_den = (uint8_t)v32;
+#endif
     if (qs_nvs_read_int32(NVS_KEY_DN_IR_BRIGHTNESS, &v32) == AICAM_OK &&
         v32 >= 0 && v32 <= 100) {
         config->ir_brightness = (uint8_t)v32;

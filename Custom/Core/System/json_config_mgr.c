@@ -160,7 +160,7 @@
              .fill_light_while_streaming = AICAM_FALSE
          },
          .day_night_config = {
-             .auto_source = DAY_NIGHT_SOURCE_ISP_STATS,
+             .auto_source = DAY_NIGHT_SOURCE_LIGHT_SENSOR,
              .day_scene = IMAGE_ISP_MODE_OUTDOOR,
              .time_start_hour = 18,
              .time_start_minute = 0,
@@ -168,6 +168,7 @@
              .time_end_minute = 0,
              .light_sensor_night_threshold = 20,
              .light_sensor_day_threshold = 80,
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
              .isp_night_enter_lux = 50,
              .isp_day_enter_lux = 150,
              .isp_night_enter_exposure_us = 20000,
@@ -178,6 +179,7 @@
              .isp_day_enter_avgl = 80,
              .isp_ema_alpha_num = 1,
              .isp_ema_alpha_den = 4,
+#endif
              .ir_brightness = 50
          }
      },
@@ -1265,7 +1267,7 @@ aicam_result_t json_config_set_day_night_config(const day_night_config_t *day_ni
     {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    if (day_night_config->auto_source > DAY_NIGHT_SOURCE_ISP_STATS)
+    if (day_night_config->auto_source > DAY_NIGHT_SOURCE_MAX)
     {
         return AICAM_ERROR_INVALID_PARAM;
     }

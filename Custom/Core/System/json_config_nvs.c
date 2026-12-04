@@ -889,6 +889,7 @@ aicam_result_t json_config_save_day_night_config_to_nvs(const day_night_config_t
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save day/night light-sensor day threshold to NVS");
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
     result = json_config_nvs_write_uint32(NVS_KEY_DN_ISP_NIGHT_LUX, config->isp_night_enter_lux);
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save day/night isp night lux to NVS");
@@ -928,6 +929,7 @@ aicam_result_t json_config_save_day_night_config_to_nvs(const day_night_config_t
     result = json_config_nvs_write_uint32(NVS_KEY_DN_ISP_EMA_DEN, config->isp_ema_alpha_den);
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save day/night isp ema denominator to NVS");
+#endif
 
     result = json_config_nvs_write_uint32(NVS_KEY_DN_IR_BRIGHTNESS, config->ir_brightness);
     if (result != AICAM_OK)
@@ -2416,9 +2418,22 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
 
     // Load day/night configuration (IR board feature; dormant on standard)
     result = json_config_nvs_read_uint32(NVS_KEY_DN_SOURCE, &temp_uint32);
-    if (result == AICAM_OK && temp_uint32 <= (uint32_t)DAY_NIGHT_SOURCE_ISP_STATS)
-        config->device_service.day_night_config.auto_source = (day_night_source_t)temp_uint32;
-    else
+    if (result == AICAM_OK) {
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        if (temp_uint32 <= (uint32_t)DAY_NIGHT_SOURCE_MAX)
+            config->device_service.day_night_config.auto_source = (day_night_source_t)temp_uint32;
+#else
+        /* Legacy ISP_STATS (2) collapses to ambient light — the product UI
+         * already treats that path as "adaptive by brightness". */
+        if (temp_uint32 == DAY_NIGHT_SOURCE_ISP_STATS_LEGACY) {
+            config->device_service.day_night_config.auto_source = DAY_NIGHT_SOURCE_LIGHT_SENSOR;
+            (void)json_config_nvs_write_uint32(NVS_KEY_DN_SOURCE,
+                                               (uint32_t)DAY_NIGHT_SOURCE_LIGHT_SENSOR);
+        } else if (temp_uint32 <= (uint32_t)DAY_NIGHT_SOURCE_MAX) {
+            config->device_service.day_night_config.auto_source = (day_night_source_t)temp_uint32;
+        }
+#endif
+    } else
         json_config_nvs_write_uint32(NVS_KEY_DN_SOURCE, (uint32_t)config->device_service.day_night_config.auto_source);
 
     result = json_config_nvs_read_uint32(NVS_KEY_DN_TIME_S_H, &temp_uint32);
@@ -2457,6 +2472,7 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
     else
         json_config_nvs_write_uint32(NVS_KEY_DN_LS_DAY_TH, config->device_service.day_night_config.light_sensor_day_threshold);
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
     result = json_config_nvs_read_uint32(NVS_KEY_DN_ISP_NIGHT_LUX, &temp_uint32);
     if (result == AICAM_OK)
         config->device_service.day_night_config.isp_night_enter_lux = temp_uint32;
@@ -2516,6 +2532,7 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
         config->device_service.day_night_config.isp_ema_alpha_den = (uint8_t)temp_uint32;
     else
         json_config_nvs_write_uint32(NVS_KEY_DN_ISP_EMA_DEN, config->device_service.day_night_config.isp_ema_alpha_den);
+#endif
 
     result = json_config_nvs_read_uint32(NVS_KEY_DN_IR_BRIGHTNESS, &temp_uint32);
     if (result == AICAM_OK && temp_uint32 <= 100u)
