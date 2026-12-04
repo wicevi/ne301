@@ -12,7 +12,7 @@ export const ISP_MODE_DAY = 0
 export const ISP_MODE_NIGHT = 2
 export const ISP_MODE_AUTO = 3
 
-export type DayNightSource = 'time' | 'light_sensor' | 'isp_stats'
+export type DayNightSource = 'time' | 'light_sensor'
 /** Daytime IQ scene of the IR board: which day profile is used while in DAY. */
 export type DayNightScene = 'outdoor' | 'indoor'
 
@@ -29,18 +29,6 @@ export interface DayNightConfig {
     light_sensor: {
         night_threshold: number
         day_threshold: number
-    }
-    isp_stats: {
-        night_enter_lux: number
-        day_enter_lux: number
-        night_enter_exposure_us: number
-        night_enter_gain_mdb: number
-        night_enter_avgl: number
-        day_enter_exposure_us: number
-        day_enter_gain_mdb: number
-        day_enter_avgl: number
-        ema_alpha_num: number
-        ema_alpha_den: number
     }
     ir_brightness: number
 }

@@ -633,13 +633,33 @@ typedef struct {
 } light_config_t;
 
 /**
+ * ISP-statistics auto source (lux/avgL/exposure/gain). Product UI now uses
+ * time + ambient light only; keep the code behind this switch so it can be
+ * revived without resurrecting deleted NVS keys / API shapes.
+ * 0 = compiled out of export/import, HTTP, NVS round-trip and runtime.
+ */
+#ifndef DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+#define DAY_NIGHT_ISP_STATS_SOURCE_ENABLE  0
+#endif
+
+/**
  * @brief Day/Night auto-switch judgment source (IR board only)
  */
 typedef enum {
     DAY_NIGHT_SOURCE_TIME         = 0,  // custom time range
     DAY_NIGHT_SOURCE_LIGHT_SENSOR = 1,  // ambient light sensor (ADC percent)
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
     DAY_NIGHT_SOURCE_ISP_STATS    = 2,  // ISP statistics (lux/avgL/exposure/gain)
+#endif
 } day_night_source_t;
+
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+#define DAY_NIGHT_SOURCE_MAX  DAY_NIGHT_SOURCE_ISP_STATS
+#else
+#define DAY_NIGHT_SOURCE_MAX  DAY_NIGHT_SOURCE_LIGHT_SENSOR
+/* Legacy NVS / export numeric value when ISP source was still shipped. */
+#define DAY_NIGHT_SOURCE_ISP_STATS_LEGACY  2u
+#endif
 
 /**
  * @brief Day/Night configuration (IR board only)
@@ -668,6 +688,7 @@ typedef struct {
     uint8_t  light_sensor_night_threshold;   // <= enter night
     uint8_t  light_sensor_day_threshold;     // >= return to day (hysteresis)
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
     /* ISP_STATS source */
     uint32_t isp_night_enter_lux;            // lux EMA <= -> night
     uint32_t isp_day_enter_lux;              // lux EMA >= -> day
@@ -679,6 +700,7 @@ typedef struct {
     uint8_t  isp_day_enter_avgl;             // average L (0-255)
     uint8_t  isp_ema_alpha_num;              // EMA smoothing numerator
     uint8_t  isp_ema_alpha_den;              // EMA smoothing denominator
+#endif
 
     /* IR light */
     uint8_t  ir_brightness;                  // IR light intensity when night (0-100)

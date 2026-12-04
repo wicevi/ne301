@@ -1037,6 +1037,7 @@ static const osThreadAttr_t dnTask_attributes = {
     .stack_size = sizeof(s_dn_task_stack),
 };
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
 static uint32_t dn_ema_u32(uint32_t old_v, uint32_t new_v, uint8_t num, uint8_t den)
 {
     if ((den == 0U) || (num >= den)) {
@@ -1049,6 +1050,7 @@ static uint8_t dn_ema_u8(uint8_t old_v, uint8_t new_v, uint8_t num, uint8_t den)
 {
     return (uint8_t)dn_ema_u32((uint32_t)old_v, (uint32_t)new_v, num, den);
 }
+#endif /* DAY_NIGHT_ISP_STATS_SOURCE_ENABLE */
 
 static aicam_bool_t dn_sensor_supports_night_iq(void)
 {
@@ -1178,6 +1180,7 @@ static uint32_t dn_eval_light_sensor(uint32_t current)
     return current;
 }
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
 /* ISP_STATS source: lux/avgL/exposure/gain EMA with hysteresis. */
 static uint32_t dn_eval_isp_stats(uint32_t current)
 {
@@ -1243,6 +1246,7 @@ static uint32_t dn_eval_isp_stats(uint32_t current)
     }
     return current;
 }
+#endif
 
 static void day_night_process_tick(void)
 {
@@ -1268,9 +1272,13 @@ static void day_night_process_tick(void)
         case DAY_NIGHT_SOURCE_LIGHT_SENSOR:
             target = dn_eval_light_sensor(current);
             break;
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
         case DAY_NIGHT_SOURCE_ISP_STATS:
-        default:
             target = dn_eval_isp_stats(current);
+            break;
+#endif
+        default:
+            target = dn_eval_light_sensor(current);
             break;
     }
 
@@ -1311,7 +1319,9 @@ static uint32_t dn_eval_startup_target(void)
         case DAY_NIGHT_SOURCE_TIME:
             return dn_eval_time();
         case DAY_NIGHT_SOURCE_LIGHT_SENSOR:
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
         case DAY_NIGHT_SOURCE_ISP_STATS:
+#endif
         default:
             /* Evaluate against the boot default (DAY): only a dark reading
                (<= night threshold) switches to NIGHT right away. */
@@ -1428,7 +1438,7 @@ aicam_result_t device_service_day_night_set_config(const day_night_config_t *con
         /* Day/night switching is an IR-board feature only. */
         return AICAM_ERROR_NOT_SUPPORTED;
     }
-    if (config->auto_source > DAY_NIGHT_SOURCE_ISP_STATS || config->ir_brightness > 100U ||
+    if (config->auto_source > DAY_NIGHT_SOURCE_MAX || config->ir_brightness > 100U ||
         config->day_scene > IMAGE_ISP_MODE_INDOOR) {
         return AICAM_ERROR_INVALID_PARAM;
     }
@@ -1639,7 +1649,9 @@ static uint32_t dn_capture_effective_mode(const day_night_config_t *fast_cfg, ui
             LOG_SVC_WARN("[DN] fast: light sensor read failed, default day");
             return IMAGE_ISP_MODE_DAY;
         }
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
         case DAY_NIGHT_SOURCE_ISP_STATS:
+#endif
         default:
             return IMAGE_ISP_MODE_DAY;
     }
@@ -1680,7 +1692,7 @@ uint32_t device_service_day_night_capture_prepare(const day_night_config_t *fast
             bri = fast_cfg->ir_brightness;
         }
         log_isp_mode = fast_isp_mode;
-        log_source = fast_cfg ? fast_cfg->auto_source : DAY_NIGHT_SOURCE_ISP_STATS;
+        log_source = fast_cfg ? fast_cfg->auto_source : DAY_NIGHT_SOURCE_LIGHT_SENSOR;
     }
 
     if (on) *on = night;

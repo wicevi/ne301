@@ -313,6 +313,65 @@ static void parse_device_service(cJSON *json, device_service_config_t *cfg)
     cJSON *isp_cfg = cJSON_GetObjectItem(json, "isp_config");
     if (cJSON_IsObject(isp_cfg))
         parse_isp_config(isp_cfg, &cfg->isp_config);
+
+    /* Day/night (IR board). Present on both board variants in NVS; runtime is
+     * gated by board_is_ir(). Absent key keeps the device's current values. */
+    cJSON *dn_cfg = cJSON_GetObjectItem(json, "day_night_config");
+    if (cJSON_IsObject(dn_cfg)) {
+        day_night_config_t *dn = &cfg->day_night_config;
+        uint32_t tmp;
+
+        tmp = (uint32_t)dn->auto_source;
+        json_get_uint32(dn_cfg, "auto_source", &tmp);
+#if !DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        if (tmp == DAY_NIGHT_SOURCE_ISP_STATS_LEGACY)
+            tmp = (uint32_t)DAY_NIGHT_SOURCE_LIGHT_SENSOR;
+#endif
+        if (tmp <= (uint32_t)DAY_NIGHT_SOURCE_MAX)
+            dn->auto_source = (day_night_source_t)tmp;
+
+        tmp = dn->day_scene;
+        json_get_uint32(dn_cfg, "day_scene", &tmp);
+        if (tmp == (uint32_t)IMAGE_ISP_MODE_OUTDOOR || tmp == (uint32_t)IMAGE_ISP_MODE_INDOOR)
+            dn->day_scene = (uint8_t)tmp;
+
+        json_get_uint32(dn_cfg, "time_start_hour", &dn->time_start_hour);
+        json_get_uint32(dn_cfg, "time_start_minute", &dn->time_start_minute);
+        json_get_uint32(dn_cfg, "time_end_hour", &dn->time_end_hour);
+        json_get_uint32(dn_cfg, "time_end_minute", &dn->time_end_minute);
+
+        tmp = dn->light_sensor_night_threshold;
+        json_get_uint32(dn_cfg, "light_sensor_night_threshold", &tmp);
+        if (tmp <= 100u) dn->light_sensor_night_threshold = (uint8_t)tmp;
+        tmp = dn->light_sensor_day_threshold;
+        json_get_uint32(dn_cfg, "light_sensor_day_threshold", &tmp);
+        if (tmp <= 100u) dn->light_sensor_day_threshold = (uint8_t)tmp;
+
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        json_get_uint32(dn_cfg, "isp_night_enter_lux", &dn->isp_night_enter_lux);
+        json_get_uint32(dn_cfg, "isp_day_enter_lux", &dn->isp_day_enter_lux);
+        json_get_uint32(dn_cfg, "isp_night_enter_exposure_us", &dn->isp_night_enter_exposure_us);
+        json_get_uint32(dn_cfg, "isp_night_enter_gain_mdb", &dn->isp_night_enter_gain_mdb);
+        tmp = dn->isp_night_enter_avgl;
+        json_get_uint32(dn_cfg, "isp_night_enter_avgl", &tmp);
+        if (tmp <= 255u) dn->isp_night_enter_avgl = (uint8_t)tmp;
+        json_get_uint32(dn_cfg, "isp_day_enter_exposure_us", &dn->isp_day_enter_exposure_us);
+        json_get_uint32(dn_cfg, "isp_day_enter_gain_mdb", &dn->isp_day_enter_gain_mdb);
+        tmp = dn->isp_day_enter_avgl;
+        json_get_uint32(dn_cfg, "isp_day_enter_avgl", &tmp);
+        if (tmp <= 255u) dn->isp_day_enter_avgl = (uint8_t)tmp;
+        tmp = dn->isp_ema_alpha_num;
+        json_get_uint32(dn_cfg, "isp_ema_alpha_num", &tmp);
+        if (tmp <= 255u) dn->isp_ema_alpha_num = (uint8_t)tmp;
+        tmp = dn->isp_ema_alpha_den;
+        json_get_uint32(dn_cfg, "isp_ema_alpha_den", &tmp);
+        if (tmp <= 255u) dn->isp_ema_alpha_den = (uint8_t)tmp;
+#endif
+
+        tmp = dn->ir_brightness;
+        json_get_uint32(dn_cfg, "ir_brightness", &tmp);
+        if (tmp <= 100u) dn->ir_brightness = (uint8_t)tmp;
+    }
 }
 
 static void parse_network_service(cJSON *json, network_service_config_t *cfg)
@@ -1135,6 +1194,33 @@ static cJSON *serialize_device_service(const device_service_config_t *cfg)
     cJSON_AddItemToObject(json, "light_config", light_cfg);
 
     cJSON_AddItemToObject(json, "isp_config", serialize_isp_config(&cfg->isp_config));
+
+    {
+        const day_night_config_t *dn = &cfg->day_night_config;
+        cJSON *dn_cfg = cJSON_CreateObject();
+        cJSON_AddNumberToObject(dn_cfg, "auto_source", (double)dn->auto_source);
+        cJSON_AddNumberToObject(dn_cfg, "day_scene", dn->day_scene);
+        cJSON_AddNumberToObject(dn_cfg, "time_start_hour", dn->time_start_hour);
+        cJSON_AddNumberToObject(dn_cfg, "time_start_minute", dn->time_start_minute);
+        cJSON_AddNumberToObject(dn_cfg, "time_end_hour", dn->time_end_hour);
+        cJSON_AddNumberToObject(dn_cfg, "time_end_minute", dn->time_end_minute);
+        cJSON_AddNumberToObject(dn_cfg, "light_sensor_night_threshold", dn->light_sensor_night_threshold);
+        cJSON_AddNumberToObject(dn_cfg, "light_sensor_day_threshold", dn->light_sensor_day_threshold);
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_lux", dn->isp_night_enter_lux);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_lux", dn->isp_day_enter_lux);
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_exposure_us", dn->isp_night_enter_exposure_us);
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_gain_mdb", dn->isp_night_enter_gain_mdb);
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_avgl", dn->isp_night_enter_avgl);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_exposure_us", dn->isp_day_enter_exposure_us);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_gain_mdb", dn->isp_day_enter_gain_mdb);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_avgl", dn->isp_day_enter_avgl);
+        cJSON_AddNumberToObject(dn_cfg, "isp_ema_alpha_num", dn->isp_ema_alpha_num);
+        cJSON_AddNumberToObject(dn_cfg, "isp_ema_alpha_den", dn->isp_ema_alpha_den);
+#endif
+        cJSON_AddNumberToObject(dn_cfg, "ir_brightness", dn->ir_brightness);
+        cJSON_AddItemToObject(json, "day_night_config", dn_cfg);
+    }
 
     return json;
 }

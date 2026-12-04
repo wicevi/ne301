@@ -169,7 +169,7 @@ export default function Graphics() {
        * on purpose: awaiting it would extend `loading`, which gates the
        * <video> element the stream effect needs (see below).
        * On IR boards also derive the current switch logic from the config
-       * (mode + auto_source; isp_stats normalizes to "adaptive" in this UI). */
+       * (mode + auto_source; non-time sources map to "adaptive"). */
       getDayNightStatusReq()
         .then(st => {
           const ir = Boolean(st?.data?.configured);

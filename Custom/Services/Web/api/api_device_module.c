@@ -2360,6 +2360,13 @@ aicam_result_t device_config_import_handler(http_handler_context_t *ctx) {
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to apply configuration");
     }
 
+    /* Day/night lives in NVS via set_config, but runtime state is in
+     * device_service. Push it now so GET /day-night matches export without
+     * requiring a reboot (IR boards only; standard boards no-op). */
+    if (board_is_ir() == AICAM_TRUE) {
+        (void)device_service_day_night_set_config(&new_config.device_service.day_night_config);
+    }
+
     /* Apply the work frequency only after the config import succeeded: FSBL
      * picks it up on the next boot, same as the dedicated web setter. */
     if (sys_clk_profile > 0) {
@@ -2757,7 +2764,9 @@ static const char* dn_source_string(day_night_source_t src)
     switch (src) {
         case DAY_NIGHT_SOURCE_TIME:         return "time";
         case DAY_NIGHT_SOURCE_LIGHT_SENSOR: return "light_sensor";
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
         case DAY_NIGHT_SOURCE_ISP_STATS:    return "isp_stats";
+#endif
         default: return "unknown";
     }
 }
@@ -2784,7 +2793,12 @@ static int dn_parse_source(const char *s, day_night_source_t *out)
     if (!s || !out) return 0;
     if (strcmp(s, "time") == 0) { *out = DAY_NIGHT_SOURCE_TIME; return 1; }
     if (strcmp(s, "light_sensor") == 0) { *out = DAY_NIGHT_SOURCE_LIGHT_SENSOR; return 1; }
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
     if (strcmp(s, "isp_stats") == 0) { *out = DAY_NIGHT_SOURCE_ISP_STATS; return 1; }
+#else
+    /* Legacy clients that still post isp_stats map to ambient light. */
+    if (strcmp(s, "isp_stats") == 0) { *out = DAY_NIGHT_SOURCE_LIGHT_SENSOR; return 1; }
+#endif
     return 0;
 }
 
@@ -2819,6 +2833,7 @@ aicam_result_t device_day_night_config_handler(http_handler_context_t *ctx) {
         cJSON_AddNumberToObject(ls, "day_threshold", cfg.light_sensor_day_threshold);
         cJSON_AddItemToObject(resp, "light_sensor", ls);
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
         cJSON *isp = cJSON_CreateObject();
         cJSON_AddNumberToObject(isp, "night_enter_lux", cfg.isp_night_enter_lux);
         cJSON_AddNumberToObject(isp, "day_enter_lux", cfg.isp_day_enter_lux);
@@ -2831,6 +2846,7 @@ aicam_result_t device_day_night_config_handler(http_handler_context_t *ctx) {
         cJSON_AddNumberToObject(isp, "ema_alpha_num", cfg.isp_ema_alpha_num);
         cJSON_AddNumberToObject(isp, "ema_alpha_den", cfg.isp_ema_alpha_den);
         cJSON_AddItemToObject(resp, "isp_stats", isp);
+#endif
 
         cJSON_AddNumberToObject(resp, "ir_brightness", cfg.ir_brightness);
 
@@ -2902,7 +2918,12 @@ aicam_result_t device_day_night_config_handler(http_handler_context_t *ctx) {
             day_night_source_t s;
             if (!dn_parse_source(cJSON_GetStringValue(src_item), &s)) {
                 cJSON_Delete(req);
-                return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "auto_source must be time/light_sensor/isp_stats");
+                return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+                                          "auto_source must be time/light_sensor/isp_stats");
+#else
+                                          "auto_source must be time/light_sensor");
+#endif
             }
             cfg.auto_source = s;
         }
@@ -2947,6 +2968,7 @@ aicam_result_t device_day_night_config_handler(http_handler_context_t *ctx) {
             }
         }
 
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
         /* isp stats thresholds */
         cJSON *isp = cJSON_GetObjectItem(req, "isp_stats");
         if (isp && cJSON_IsObject(isp)) {
@@ -2962,6 +2984,7 @@ aicam_result_t device_day_night_config_handler(http_handler_context_t *ctx) {
             if ((it = cJSON_GetObjectItem(isp, "ema_alpha_num")) && cJSON_IsNumber(it)) cfg.isp_ema_alpha_num = (uint8_t)cJSON_GetNumberValue(it);
             if ((it = cJSON_GetObjectItem(isp, "ema_alpha_den")) && cJSON_IsNumber(it)) cfg.isp_ema_alpha_den = (uint8_t)cJSON_GetNumberValue(it);
         }
+#endif
 
         /* ir brightness */
         cJSON *ir = cJSON_GetObjectItem(req, "ir_brightness");

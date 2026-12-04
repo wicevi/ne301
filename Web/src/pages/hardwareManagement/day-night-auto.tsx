@@ -21,18 +21,6 @@ const DEFAULT_CONFIG: DayNightConfig = {
     night_threshold: 20,
     day_threshold: 80,
   },
-  isp_stats: {
-    night_enter_lux: 50,
-    day_enter_lux: 150,
-    night_enter_exposure_us: 20000,
-    night_enter_gain_mdb: 6000,
-    night_enter_avgl: 70,
-    day_enter_exposure_us: 8000,
-    day_enter_gain_mdb: 3000,
-    day_enter_avgl: 80,
-    ema_alpha_num: 1,
-    ema_alpha_den: 4,
-  },
   ir_brightness: 50,
 };
 
