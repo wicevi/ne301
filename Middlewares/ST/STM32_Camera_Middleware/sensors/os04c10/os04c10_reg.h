@@ -50,7 +50,7 @@ extern "C" {
 #define OS04C10_GAIN_DEFAULT       (20 * 1000)
 #define OS04C10_GAIN_UNIT_MDB      300
 #define OS04C10_EXPOSURE_MIN       0           /* in us */
-#define OS04C10_EXPOSURE_MAX       33266       /* in us, for sensor @30fps */
+#define OS04C10_EXPOSURE_MAX       33266       /* in us, @30fps VTS=1575 (728 Mbps MIPI) */
 
 // /* For 2688x1520 */
 #define OS04C10_WIDTH              2688
