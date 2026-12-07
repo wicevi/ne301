@@ -1212,10 +1212,10 @@ sl_status_t sl_net_wifi_client_up(sl_net_interface_t interface, sl_net_profile_i
     }
 
     /* Set join feature bitmap */
-    uint8_t join_feature_bitmap = 0;
-    sl_si91x_get_join_configuration(SL_WIFI_CLIENT_INTERFACE, &join_feature_bitmap);
-    join_feature_bitmap |= SL_WIFI_JOIN_FEAT_QUICK_JOIN;
-    sl_si91x_set_join_configuration(SL_WIFI_CLIENT_INTERFACE, join_feature_bitmap);
+    // uint8_t join_feature_bitmap = 0;
+    // sl_si91x_get_join_configuration(SL_WIFI_CLIENT_INTERFACE, &join_feature_bitmap);
+    // join_feature_bitmap |= SL_WIFI_JOIN_FEAT_QUICK_JOIN;
+    // sl_si91x_set_join_configuration(SL_WIFI_CLIENT_INTERFACE, join_feature_bitmap);
 
     // do {
         status = sl_wifi_connect(SL_WIFI_CLIENT_INTERFACE, &wifi_client_profile.config, 18000);
@@ -2530,18 +2530,16 @@ int sl_net_ap_netif_config(netif_config_t *netif_cfg)
     wifi_ap_profile.config.maximum_clients = netif_cfg->wireless_cfg.max_client_num;
     wifi_ap_profile.config.ssid.length = strlen(netif_cfg->wireless_cfg.ssid);
     memcpy(wifi_ap_profile.config.ssid.value, netif_cfg->wireless_cfg.ssid, wifi_ap_profile.config.ssid.length);
-    // wifi_ap_credential.data_length = strlen(netif_cfg->wireless_cfg.pw);
-    // currently, the AP interface does not support password setting, so the security mode is set to open. The password setting function will be supported in the future.
-    // if (wifi_ap_credential.data_length < 8) {
+    wifi_ap_credential.data_length = strlen(netif_cfg->wireless_cfg.pw);
+    if (wifi_ap_credential.data_length < 8) {
         wifi_ap_profile.config.security = SL_WIFI_OPEN;
         wifi_ap_profile.config.credential_id = SL_WIFI_NO_CREDENTIAL_ID;
-    // } else {
-    //     memcpy(wifi_ap_credential.data, netif_cfg->wireless_cfg.pw, wifi_ap_credential.data_length);
-    //     wifi_ap_profile.config.security = (sl_wifi_security_t)netif_cfg->wireless_cfg.security;
-    //     wifi_ap_profile.config.credential_id = SL_NET_DEFAULT_WIFI_AP_CREDENTIAL_ID;
-    // }
-    // wifi_ap_profile.config.encryption = (sl_wifi_encryption_t)netif_cfg->wireless_cfg.encryption;
-    wifi_ap_profile.config.encryption = WIRELESS_DEFAULT_ENCRYPTION;
+    } else {
+        memcpy(wifi_ap_credential.data, netif_cfg->wireless_cfg.pw, wifi_ap_credential.data_length);
+        wifi_ap_profile.config.security = (sl_wifi_security_t)netif_cfg->wireless_cfg.security;
+        wifi_ap_profile.config.credential_id = SL_NET_DEFAULT_WIFI_AP_CREDENTIAL_ID;
+    }
+    wifi_ap_profile.config.encryption = (sl_wifi_encryption_t)netif_cfg->wireless_cfg.encryption;
     wifi_ap_profile.config.channel.channel = netif_cfg->wireless_cfg.channel;
     
     if (netif_cfg->ip_mode == NETIF_IP_MODE_STATIC) wifi_ap_profile.ip.mode = SL_IP_MANAGEMENT_STATIC_IP;
