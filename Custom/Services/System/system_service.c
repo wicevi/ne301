@@ -3903,6 +3903,25 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                      jpeg_size, (unsigned long)frame_id, (unsigned long)step_duration);
     }
 
+    /* Capture/QS freeze under the nn mutex (nn_inference_frame_owned). QS
+     * keeps its own snapshot in s_ai_result and only hands us a shallow
+     * alias, so clone once more here for an independently owned copy.
+     * device_service paths already return an owned result. */
+    aicam_bool_t nn_owned = AICAM_FALSE;
+    if (enable_ai && nn_result.is_valid) {
+        if (requires_time_optimized_mode && quick_snapshot_is_init()) {
+            nn_result_t qs_snap = nn_result;
+            memset(&nn_result, 0, sizeof(nn_result));
+            if (nn_result_deep_copy(&nn_result, &qs_snap) == 0) {
+                nn_owned = AICAM_TRUE;
+            } else {
+                LOG_SVC_ERROR("AI result deep-copy failed - dropping AI payload for this capture");
+            }
+        } else {
+            nn_owned = AICAM_TRUE;
+        }
+    }
+
     /* Route ALL modes through upload_coordinator. It handles:
      *   INSTANT    → persist + synchronous upload via upload_one_record()
      *   BATCH      → persist + kick when batch_count reached
@@ -3989,6 +4008,10 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                 }
                 jpeg_buffer = NULL;
                 jpeg_copy = NULL;
+                if (nn_owned) {
+                    nn_result_release(&nn_result);
+                    nn_owned = AICAM_FALSE;
+                }
                 g_capture_in_progress = AICAM_FALSE;
                 return AICAM_OK;
             }
@@ -4075,6 +4098,14 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
             device_service_camera_free_jpeg_buffer(inf_jpeg);
         }
         if (ai_json) cJSON_free(ai_json);
+        if (ai_result_ptr) {
+            mqtt_service_release_ai_result(&mqtt_ai_result);
+            ai_result_ptr = NULL;
+        }
+        if (nn_owned) {
+            nn_result_release(&nn_result);
+            nn_owned = AICAM_FALSE;
+        }
         if (jpeg_copy && jpeg_buffer == jpeg_copy) {
             buffer_free(jpeg_buffer);
         } else {

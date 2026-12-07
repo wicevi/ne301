@@ -2279,9 +2279,11 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
 
         /* Load AI result from persisted file if present */
         mqtt_ai_result_t ai_from_disk;
+        aicam_bool_t ai_owned = AICAM_FALSE;
         const mqtt_ai_result_t *ai_ptr = NULL;
         if (load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
             ai_ptr = &ai_from_disk;
+            ai_owned = AICAM_TRUE;
         }
 
         int rc;
@@ -2289,6 +2291,9 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
             rc = mqtt_service_publish_image_with_ai(NULL, jpeg, jpeg_size, &m, ai_ptr);
         } else {
             rc = mqtt_service_publish_image_chunked(NULL, jpeg, jpeg_size, &m, ai_ptr, 100 * 1024);
+        }
+        if (ai_owned) {
+            mqtt_service_release_ai_result(&ai_from_disk);
         }
         if (rc >= 0) {
             msg_id = rc;
@@ -2315,7 +2320,7 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
 
 /* Load persisted AI result from disk. Returns AICAM_OK and fills *out if the
  * ai_result JSON file exists and can be parsed into nn_result_t. Caller must
- * free *out with buffer_free. */
+ * release *out with mqtt_service_release_ai_result(). */
 static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                                                mqtt_ai_result_t *out)
 {
@@ -2356,7 +2361,9 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                         cJSON *cy = cJSON_GetObjectItem(d, "y");
                         cJSON *cw = cJSON_GetObjectItem(d, "width");
                         cJSON *ch = cJSON_GetObjectItem(d, "height");
-                        cJSON *cc = cJSON_GetObjectItem(d, "conf");
+                        /* Writer uses "confidence"; accept legacy "conf" too */
+                        cJSON *cc = cJSON_GetObjectItem(d, "confidence");
+                        if (!cc) cc = cJSON_GetObjectItem(d, "conf");
                         cJSON *ccls = cJSON_GetObjectItem(d, "class_name");
                         if (cx) nn.od.detects[i].x = (float)cx->valuedouble;
                         if (cy) nn.od.detects[i].y = (float)cy->valuedouble;
@@ -2389,12 +2396,20 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                         cJSON *cy = cJSON_GetObjectItem(p, "y");
                         cJSON *cw = cJSON_GetObjectItem(p, "width");
                         cJSON *ch = cJSON_GetObjectItem(p, "height");
-                        cJSON *cc = cJSON_GetObjectItem(p, "conf");
+                        cJSON *cc = cJSON_GetObjectItem(p, "confidence");
+                        if (!cc) cc = cJSON_GetObjectItem(p, "conf");
+                        cJSON *ccls = cJSON_GetObjectItem(p, "class_name");
                         if (cx) nn.mpe.detects[i].x = (float)cx->valuedouble;
                         if (cy) nn.mpe.detects[i].y = (float)cy->valuedouble;
                         if (cw) nn.mpe.detects[i].width = (float)cw->valuedouble;
                         if (ch) nn.mpe.detects[i].height = (float)ch->valuedouble;
                         if (cc) nn.mpe.detects[i].conf = (float)cc->valuedouble;
+                        if (ccls && cJSON_IsString(ccls)) {
+                            size_t clen = strlen(ccls->valuestring) + 1;
+                            nn.mpe.detects[i].class_name = (char *)buffer_calloc(1, clen);
+                            if (nn.mpe.detects[i].class_name)
+                                memcpy(nn.mpe.detects[i].class_name, ccls->valuestring, clen);
+                        }
                     }
                     nn.mpe.nb_detect = (uint8_t)n;
                     nn.is_valid = 1;
@@ -2404,14 +2419,16 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
     }
     cJSON_Delete(json);
 
-    if (!nn.is_valid) return AICAM_ERROR;
+    if (!nn.is_valid) {
+        nn_result_release(&nn);
+        return AICAM_ERROR;
+    }
 
-    /* Build mqtt_ai_result_t with default model info.
-     * NOTE: mqtt_service_init_ai_result does a shallow memcpy of nn_result_t,
-     * so the detects/class_name pointers are now owned by *out. Do NOT free
-     * the arrays here — the caller stack-lifetime outlives the MQTT call. */
-    mqtt_service_init_ai_result(out, &nn, NULL, NULL, 0);
-    return AICAM_OK;
+    /* mqtt_service_init_ai_result deep-copies into *out; release the parse
+     * scratch so ownership lives solely in *out. */
+    aicam_result_t ir = mqtt_service_init_ai_result(out, &nn, NULL, NULL, 0);
+    nn_result_release(&nn);
+    return ir;
 }
 
 /* Webhook serial path: load + push + wait_pending + move/retry. */
@@ -2438,15 +2455,21 @@ static aicam_result_t upload_one_record_webhook(FS_Type_t fs, const char *id)
     if (webhook_service_is_enabled()) {
         /* Load AI result from persisted file if present */
         mqtt_ai_result_t ai_from_disk;
+        aicam_bool_t ai_owned = AICAM_FALSE;
         const mqtt_ai_result_t *ai_ptr = NULL;
         if (load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
             ai_ptr = &ai_from_disk;
+            ai_owned = AICAM_TRUE;
         }
 
         uint8_t *copy = (uint8_t *)buffer_calloc(1, jpeg_size);
         if (copy) {
             memcpy(copy, jpeg, jpeg_size);
             aicam_result_t pr = webhook_service_push_capture(copy, jpeg_size, &m, ai_ptr);
+            if (ai_owned) {
+                mqtt_service_release_ai_result(&ai_from_disk);
+                ai_owned = AICAM_FALSE;
+            }
             if (pr == AICAM_OK) {
                 result = (webhook_service_wait_pending(30000) == AICAM_OK) ? AICAM_OK : AICAM_ERROR;
             } else {
@@ -2454,6 +2477,9 @@ static aicam_result_t upload_one_record_webhook(FS_Type_t fs, const char *id)
                 result = AICAM_ERROR;
             }
         } else {
+            if (ai_owned) {
+                mqtt_service_release_ai_result(&ai_from_disk);
+            }
             result = AICAM_ERROR_NO_MEMORY;
         }
     } else {
@@ -2588,10 +2614,12 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
 
             /* AI result: use caller-provided, or load from persisted file */
             mqtt_ai_result_t ai_from_disk;
+            aicam_bool_t ai_owned = AICAM_FALSE;
             const mqtt_ai_result_t *ai_ptr = ai_result_in;
             if (!ai_ptr) {
                 if (load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
                     ai_ptr = &ai_from_disk;
+                    ai_owned = AICAM_TRUE;
                 }
             }
 
@@ -2600,6 +2628,9 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                 rc = mqtt_service_publish_image_with_ai(NULL, jpeg, m.size, &m, ai_ptr);
             } else {
                 rc = mqtt_service_publish_image_chunked(NULL, jpeg, m.size, &m, ai_ptr, 100 * 1024);
+            }
+            if (ai_owned) {
+                mqtt_service_release_ai_result(&ai_from_disk);
             }
             if (rc >= 0) {
                 /* publish_image_with_ai just queues the message - wait for the
@@ -3657,7 +3688,9 @@ aicam_result_t upload_coordinator_enqueue_capture(
         /* Sync attempt. Only on success do we kick a sweep of pending/ -
          * a successful upload means the channel is up, so earlier-failed
          * records are worth retrying now. On failure the channel is down
-         * and a sweep would just waste IO; leave pending/ untouched. */
+         * and a sweep would just waste IO; leave pending/ untouched.
+         * Prefer the in-RAM owned AI snapshot when the caller still holds
+         * one - no extra _a.json read on the hot path. */
         {
             aicam_result_t r = upload_one_record(fs, id, ai_result);
             UPLOAD_LOG("INSTANT upload_one_record=%d\r\n", r);

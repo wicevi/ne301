@@ -2845,16 +2845,15 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
     // 5. AI inference (optional)
     if (need_ai_inference && input_frame_buffer)
     {
-        nn_result_t nn_result_copy;
-        memset(&nn_result_copy, 0, sizeof(nn_result_t));
-        ret = nn_inference_frame(input_frame_buffer, pipe2_fb_len, &nn_result_copy);
+        /* Owned snapshot frozen under nn mutex - caller must nn_result_release. */
+        memset(nn_result, 0, sizeof(*nn_result));
+        ret = nn_inference_frame_owned(input_frame_buffer, pipe2_fb_len, nn_result);
         if (ret != AICAM_OK)
         {
             LOG_SVC_WARN("AI inference failed :%d", ret);
             result = AICAM_ERROR_INVALID_PARAM;
             goto cleanup;
         }
-        memcpy(nn_result, &nn_result_copy, sizeof(nn_result_t));
     }
 
 cleanup:
@@ -3237,16 +3236,15 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
     // 11. AI inference (same as device_service_camera_capture)
     if (need_ai_inference && input_frame_buffer)
     {
-        nn_result_t nn_result_copy;
-        memset(&nn_result_copy, 0, sizeof(nn_result_t));
-        ret = nn_inference_frame(input_frame_buffer, pipe2_fb_len, &nn_result_copy);
+        /* Owned snapshot frozen under nn mutex - caller must nn_result_release. */
+        memset(nn_result, 0, sizeof(*nn_result));
+        ret = nn_inference_frame_owned(input_frame_buffer, pipe2_fb_len, nn_result);
         if (ret != AICAM_OK)
         {
             LOG_SVC_WARN("[FAST] AI inference failed: %d", ret);
             result = AICAM_ERROR_INVALID_PARAM;
             goto cleanup;
         }
-        memcpy(nn_result, &nn_result_copy, sizeof(nn_result_t));
         LOG_SVC_INFO("[FAST] AI inference completed: %d detections", nn_result->od.nb_detect);
     }
 

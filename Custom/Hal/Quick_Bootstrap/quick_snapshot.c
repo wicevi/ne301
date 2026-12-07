@@ -902,15 +902,20 @@ static void qs_ai_thread(void *argument)
 
     s_ai_inference_time_ms = 0;
     if (s_ai_fb && s_ai_fb_size > 0) {
-        memset(&s_ai_result, 0, sizeof(s_ai_result));
+        /* Drop any prior owned snapshot before replacing. */
+        nn_result_release(&s_ai_result);
 
         /* thresholds from config are stored as uint32; device_service uses float. */
         (void)nn_set_confidence_threshold((float)s_cfg.confidence_threshold / 100.0f);
         (void)nn_set_nms_threshold((float)s_cfg.nms_threshold / 100.0f);
 
         uint32_t start = osKernelGetTickCount();
-        (void)nn_inference_frame(s_ai_fb, s_ai_fb_size, &s_ai_result);
+        /* Freeze under nn mutex inside owned inference - no post-unlock race. */
+        if (nn_inference_frame_owned(s_ai_fb, s_ai_fb_size, &s_ai_result) != 0) {
+            memset(&s_ai_result, 0, sizeof(s_ai_result));
+        }
         s_ai_inference_time_ms = osKernelGetTickCount() - start;
+
         QT_TRACE("[QS] ", "infer %lums valid=%u type=%d",
                  (unsigned long)s_ai_inference_time_ms,
                  (unsigned)s_ai_result.is_valid,

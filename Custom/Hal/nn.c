@@ -22,6 +22,7 @@
 #include "camera.h"
 #include "mem_map.h"
 #include "storage.h"
+#include "buffer_mgr.h"
 
 /* ==================== internal data structure ==================== */
 
@@ -49,6 +50,10 @@ static void flush_input_cache(nn_t *nn)
         SCB_CleanInvalidateDCache_by_Addr(nn->input_buffer[i], nn->input_buffer_size[i]);
     }
 }
+
+/* Defined with the result-ownership helpers further below; needed here so
+ * inference can freeze under nn->mtx_id before unlock. */
+int nn_result_deep_copy(nn_result_t *dst, const nn_result_t *src);
 
 static void npu_mutex_acquire(void)
 {
@@ -745,7 +750,11 @@ int nn_instance_get_model_info(nn_handle_t handle, nn_model_info_t *info)
     return 0;
 }
 
-int nn_instance_inference_frame(nn_handle_t handle, uint8_t *input_data, uint32_t input_size, nn_result_t *result)
+static int nn_instance_inference_frame_impl(nn_handle_t handle,
+                                            uint8_t *input_data,
+                                            uint32_t input_size,
+                                            nn_result_t *result,
+                                            bool own_result)
 {
     nn_t *nn = (nn_t *)handle;
     if (!nn || nn->state != NN_STATE_READY || !input_data || !result) {
@@ -803,10 +812,37 @@ int nn_instance_inference_frame(nn_handle_t handle, uint8_t *input_data, uint32_
 
     memcpy(nn->input_buffer[0], input_data, input_size);
 
-    int ret = model_run(nn, result, false);
+    /* own_result: freeze under nn->mtx_id before unlock so the next inference
+     * cannot rewrite the PP detect buffer while we copy. Preview keeps the
+     * shallow path (own_result=false) to avoid per-frame heap traffic. */
+    nn_result_t live;
+    nn_result_t *run_out = result;
+    if (own_result) {
+        memset(&live, 0, sizeof(live));
+        run_out = &live;
+    }
+
+    int ret = model_run(nn, run_out, false);
+    if (ret == 0 && own_result) {
+        if (nn_result_deep_copy(result, &live) != 0) {
+            memset(result, 0, sizeof(*result));
+            osMutexRelease(nn->mtx_id);
+            return -1;
+        }
+    }
     osMutexRelease(nn->mtx_id);
 
     return ret;
+}
+
+int nn_instance_inference_frame(nn_handle_t handle, uint8_t *input_data, uint32_t input_size, nn_result_t *result)
+{
+    return nn_instance_inference_frame_impl(handle, input_data, input_size, result, false);
+}
+
+int nn_instance_inference_frame_owned(nn_handle_t handle, uint8_t *input_data, uint32_t input_size, nn_result_t *result)
+{
+    return nn_instance_inference_frame_impl(handle, input_data, input_size, result, true);
 }
 
 int nn_instance_set_confidence_threshold(nn_handle_t handle, float threshold)
@@ -908,6 +944,222 @@ int nn_instance_set_callback(nn_handle_t handle, nn_callback_t callback, void *u
 }
 
 
+/* ==================== Result ownership ==================== */
+
+static char *nn_strdup_owned(const char *s)
+{
+    size_t n;
+    char *d;
+
+    if (!s) {
+        return NULL;
+    }
+    n = strlen(s) + 1U;
+    d = (char *)buffer_calloc(1, n);
+    if (d) {
+        memcpy(d, s, n);
+    }
+    return d;
+}
+
+void nn_result_release(nn_result_t *result)
+{
+    uint8_t i;
+
+    if (!result) {
+        return;
+    }
+
+    switch (result->type) {
+        case PP_TYPE_OD:
+            if (result->od.detects) {
+                for (i = 0; i < result->od.nb_detect; i++) {
+                    buffer_free(result->od.detects[i].class_name);
+                    result->od.detects[i].class_name = NULL;
+                }
+                buffer_free(result->od.detects);
+            }
+            break;
+
+        case PP_TYPE_MPE:
+            if (result->mpe.detects) {
+                for (i = 0; i < result->mpe.nb_detect; i++) {
+                    buffer_free(result->mpe.detects[i].class_name);
+                    result->mpe.detects[i].class_name = NULL;
+                    /* keypoint_names / keypoint_connections alias model tables */
+                    result->mpe.detects[i].keypoint_names = NULL;
+                    result->mpe.detects[i].keypoint_connections = NULL;
+                }
+                buffer_free(result->mpe.detects);
+            }
+            break;
+
+        case PP_TYPE_SPE:
+            buffer_free(result->spe.keypoints);
+            result->spe.keypoint_names = NULL;
+            result->spe.keypoint_connections = NULL;
+            break;
+
+        case PP_TYPE_ISEG:
+            if (result->iseg.detects) {
+                for (i = 0; i < result->iseg.nb_detect; i++) {
+                    buffer_free(result->iseg.detects[i].class_name);
+                    result->iseg.detects[i].class_name = NULL;
+                    buffer_free(result->iseg.detects[i].mask);
+                    result->iseg.detects[i].mask = NULL;
+                }
+                buffer_free(result->iseg.detects);
+            }
+            break;
+
+        case PP_TYPE_SSEG:
+            buffer_free(result->sseg.class_map);
+            result->sseg.class_names = NULL;
+            break;
+
+        default:
+            break;
+    }
+
+    memset(result, 0, sizeof(*result));
+}
+
+int nn_result_deep_copy(nn_result_t *dst, const nn_result_t *src)
+{
+    uint8_t i;
+
+    if (!dst || !src) {
+        return -1;
+    }
+
+    memset(dst, 0, sizeof(*dst));
+    dst->type = src->type;
+    if (!src->is_valid) {
+        return 0;
+    }
+    dst->is_valid = 1;
+
+    switch (src->type) {
+        case PP_TYPE_OD:
+            if (src->od.nb_detect > 0 && src->od.detects) {
+                od_detect_t *copy = (od_detect_t *)buffer_calloc(src->od.nb_detect,
+                                                                sizeof(od_detect_t));
+                if (!copy) {
+                    memset(dst, 0, sizeof(*dst));
+                    return -1;
+                }
+                for (i = 0; i < src->od.nb_detect; i++) {
+                    copy[i] = src->od.detects[i];
+                    copy[i].class_name = nn_strdup_owned(src->od.detects[i].class_name);
+                    if (src->od.detects[i].class_name && !copy[i].class_name) {
+                        dst->type = PP_TYPE_OD;
+                        dst->is_valid = 1;
+                        dst->od.detects = copy;
+                        dst->od.nb_detect = i;
+                        nn_result_release(dst);
+                        return -1;
+                    }
+                }
+                dst->od.detects = copy;
+                dst->od.nb_detect = src->od.nb_detect;
+            }
+            break;
+
+        case PP_TYPE_MPE:
+            if (src->mpe.nb_detect > 0 && src->mpe.detects) {
+                mpe_detect_t *copy = (mpe_detect_t *)buffer_calloc(src->mpe.nb_detect,
+                                                                  sizeof(mpe_detect_t));
+                if (!copy) {
+                    memset(dst, 0, sizeof(*dst));
+                    return -1;
+                }
+                for (i = 0; i < src->mpe.nb_detect; i++) {
+                    copy[i] = src->mpe.detects[i];
+                    /* keypoints[] are inline; names/connections stay model-aliased */
+                    copy[i].class_name = nn_strdup_owned(src->mpe.detects[i].class_name);
+                    if (src->mpe.detects[i].class_name && !copy[i].class_name) {
+                        dst->type = PP_TYPE_MPE;
+                        dst->is_valid = 1;
+                        dst->mpe.detects = copy;
+                        dst->mpe.nb_detect = i;
+                        nn_result_release(dst);
+                        return -1;
+                    }
+                }
+                dst->mpe.detects = copy;
+                dst->mpe.nb_detect = src->mpe.nb_detect;
+            }
+            break;
+
+        case PP_TYPE_SPE:
+            if (src->spe.nb_keypoints > 0 && src->spe.keypoints) {
+                spe_keypoint_t *copy = (spe_keypoint_t *)buffer_calloc(src->spe.nb_keypoints,
+                                                                      sizeof(spe_keypoint_t));
+                if (!copy) {
+                    memset(dst, 0, sizeof(*dst));
+                    return -1;
+                }
+                memcpy(copy, src->spe.keypoints,
+                       (size_t)src->spe.nb_keypoints * sizeof(spe_keypoint_t));
+                dst->spe.keypoints = copy;
+                dst->spe.nb_keypoints = src->spe.nb_keypoints;
+                dst->spe.keypoint_names = src->spe.keypoint_names;
+                dst->spe.num_connections = src->spe.num_connections;
+                dst->spe.keypoint_connections = src->spe.keypoint_connections;
+            }
+            break;
+
+        case PP_TYPE_ISEG:
+            if (src->iseg.nb_detect > 0 && src->iseg.detects) {
+                iseg_detect_t *copy = (iseg_detect_t *)buffer_calloc(src->iseg.nb_detect,
+                                                                    sizeof(iseg_detect_t));
+                if (!copy) {
+                    memset(dst, 0, sizeof(*dst));
+                    return -1;
+                }
+                for (i = 0; i < src->iseg.nb_detect; i++) {
+                    copy[i] = src->iseg.detects[i];
+                    copy[i].mask = NULL; /* large shared buffer; JSON only needs mask_size */
+                    copy[i].class_name = nn_strdup_owned(src->iseg.detects[i].class_name);
+                    if (src->iseg.detects[i].class_name && !copy[i].class_name) {
+                        dst->type = PP_TYPE_ISEG;
+                        dst->is_valid = 1;
+                        dst->iseg.detects = copy;
+                        dst->iseg.nb_detect = i;
+                        nn_result_release(dst);
+                        return -1;
+                    }
+                }
+                dst->iseg.detects = copy;
+                dst->iseg.nb_detect = src->iseg.nb_detect;
+            }
+            break;
+
+        case PP_TYPE_SSEG:
+            dst->sseg.width = src->sseg.width;
+            dst->sseg.height = src->sseg.height;
+            dst->sseg.num_classes = src->sseg.num_classes;
+            dst->sseg.class_names = src->sseg.class_names;
+            if (src->sseg.class_map && src->sseg.width > 0 && src->sseg.height > 0) {
+                uint32_t map_size = src->sseg.width * src->sseg.height;
+                uint8_t *map = (uint8_t *)buffer_calloc(1, map_size);
+                if (!map) {
+                    memset(dst, 0, sizeof(*dst));
+                    return -1;
+                }
+                memcpy(map, src->sseg.class_map, map_size);
+                dst->sseg.class_map = map;
+            }
+            break;
+
+        default:
+            /* Types with no pointer payload */
+            break;
+    }
+
+    return 0;
+}
+
 /* ==================== JSON creation functions ==================== */
 /**
  * @brief Create detection result JSON
@@ -917,7 +1169,8 @@ static cJSON* create_detection_json(const od_detect_t* detection, int index) {
     if (!detection_json) return NULL;
     
     cJSON_AddNumberToObject(detection_json, "index", index);
-    cJSON_AddStringToObject(detection_json, "class_name", detection->class_name);
+    cJSON_AddStringToObject(detection_json, "class_name",
+                            detection->class_name ? detection->class_name : "");
     cJSON_AddNumberToObject(detection_json, "confidence", detection->conf);
     cJSON_AddNumberToObject(detection_json, "x", detection->x);
     cJSON_AddNumberToObject(detection_json, "y", detection->y);
@@ -935,7 +1188,8 @@ static cJSON* create_iseg_detection_json(const iseg_detect_t* detection, int ind
     if (!detection_json) return NULL;
 
     cJSON_AddNumberToObject(detection_json, "index", index);
-    cJSON_AddStringToObject(detection_json, "class_name", detection->class_name);
+    cJSON_AddStringToObject(detection_json, "class_name",
+                            detection->class_name ? detection->class_name : "");
     cJSON_AddNumberToObject(detection_json, "confidence", detection->conf);
     cJSON_AddNumberToObject(detection_json, "x", detection->x);
     cJSON_AddNumberToObject(detection_json, "y", detection->y);
@@ -1716,6 +1970,14 @@ int nn_inference_frame(uint8_t *input_data, uint32_t input_size, nn_result_t *re
         return -1;
     }
     return nn_instance_inference_frame(g_nn_single_instance, input_data, input_size, result);
+}
+
+int nn_inference_frame_owned(uint8_t *input_data, uint32_t input_size, nn_result_t *result)
+{
+    if (!g_nn_single_instance) {
+        return -1;
+    }
+    return nn_instance_inference_frame_owned(g_nn_single_instance, input_data, input_size, result);
 }
 
 int nn_set_confidence_threshold(float threshold)

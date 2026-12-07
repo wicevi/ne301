@@ -3317,6 +3317,8 @@ aicam_result_t mqtt_service_generate_image_id(char *image_id, const char *prefix
 
 /**
  * @brief Initialize mqtt_ai_result_t structure
+ * @details Deep-copies nn_result so MQTT/serialize paths own a frozen snapshot
+ *          and cannot race the live postprocess buffer.
  */
 aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
                                         const nn_result_t *nn_result,
@@ -3345,9 +3347,12 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
     
     mqtt_result->inference_time_ms = inference_time_ms;
     
-    // Copy AI result if provided
+    /* Deep-copy AI result so detect pointers are owned by mqtt_result */
     if (nn_result) {
-        memcpy(&mqtt_result->ai_result, nn_result, sizeof(nn_result_t));
+        if (nn_result_deep_copy(&mqtt_result->ai_result, nn_result) != 0) {
+            memset(mqtt_result, 0, sizeof(*mqtt_result));
+            return AICAM_ERROR_NO_MEMORY;
+        }
     }
     
     // Get thresholds from nn module
@@ -3358,6 +3363,15 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
     mqtt_result->nms_threshold = nms_threshold;
     
     return AICAM_OK;
+}
+
+void mqtt_service_release_ai_result(mqtt_ai_result_t *mqtt_result)
+{
+    if (!mqtt_result) {
+        return;
+    }
+    nn_result_release(&mqtt_result->ai_result);
+    memset(mqtt_result, 0, sizeof(*mqtt_result));
 }
 
 /**

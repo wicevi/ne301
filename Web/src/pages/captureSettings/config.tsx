@@ -563,138 +563,136 @@ export default function CaptureConfig() {
         </button>
         {aiSectionOpen && (
           <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col gap-2">
-            {/* annotated result image — hidden when storage=none (nothing is saved) */}
+            {/* Annotated result image only makes sense when something is stored.
+             * AI filter still gates upload in instant+none, so keep it visible. */}
             {showStorageSection && (
-              <div className="flex flex-col gap-2">
-                  <div className="flex justify-between gap-4 items-center">
-                    <div className="flex items-center gap-2">
-                      <Label>{i18n._('sys.capture_settings.capture_storage_ai_drawn')}</Label>
-                      <InfoTip text={i18n._('sys.capture_settings.capture_storage_ai_drawn_tip').toString()} />
-                    </div>
-                    <Switch
-                      checked={captureStorageAi}
-                      onCheckedChange={setCaptureStorageAi}
-                    />
+              <>
+                <div className="flex justify-between gap-4 items-center">
+                  <div className="flex items-center gap-2">
+                    <Label>{i18n._('sys.capture_settings.capture_storage_ai_drawn')}</Label>
+                    <InfoTip text={i18n._('sys.capture_settings.capture_storage_ai_drawn_tip').toString()} />
                   </div>
-                  <Separator />
-                  <div className="flex justify-between gap-4 items-center">
-                    <div className="flex items-center gap-2">
-                      <Label>{i18n._('sys.capture_settings.ai_filter_switch')}</Label>
-                      <InfoTip text={i18n._('sys.capture_settings.ai_filter_enable_tip').toString()} />
-                    </div>
-                    <Switch
-                      checked={cfg.ai_filter_enable ?? false}
-                      onCheckedChange={(v) => patch('ai_filter_enable', v)}
-                    />
-                  </div>
-                  {cfg.ai_filter_enable && (
-                    <>
-                      <Separator />
-                      <div className="w-full flex items-center justify-between gap-4">
-                        <div className="flex items-center gap-2">
-                          <Label>{i18n._('sys.capture_settings.ai_filter_threshold')}</Label>
-                          <InfoTip text={i18n._('sys.capture_settings.ai_filter_threshold_tip').toString()} />
-                        </div>
-                        <div className="flex items-center gap-2 flex-1">
-                          <Slider
-                            className="flex-1 min-w-16"
-                            value={cfg.ai_filter_threshold ?? 50}
-                            max={100}
-                            step={1}
-                            min={1}
-                            onChange={(value) => patch('ai_filter_threshold', value)}
-                          />
-                          <Input
-                            className="w-16"
-                            type="number"
-                            min={1}
-                            max={100}
-                            step={1}
-                            value={cfg.ai_filter_threshold ?? 50}
-                            onChange={(e) => {
-                              const v = parseInt((e.target as HTMLInputElement).value || '1', 10);
-                              patch('ai_filter_threshold', Math.min(100, Math.max(1, v)));
-                            }}
-                          />
-                        </div>
-                      </div>
-                      <Separator />
-                      {/* Allowed result labels: the SELECTION lives in its own
-                       * block (chip click removes); the candidate list (80
-                       * classes on COCO models) collapses behind a toggle and
-                       * scrolls when open, so it never floods the page. */}
-                      <div className="flex flex-col gap-2">
-                        <div className="flex items-center gap-2">
-                          <Label>{i18n._('sys.capture_settings.ai_filter_labels')}</Label>
-                          <InfoTip text={i18n._('sys.capture_settings.ai_filter_labels_tip').toString()} />
-                        </div>
-                        {/* selected results block */}
-                        <div className="border border-gray-200 border-solid rounded-md p-2 flex flex-wrap gap-2 items-center min-h-9">
-                          {allowedLabels.length === 0 ? (
-                            <span className="text-sm px-2 py-1 rounded-md bg-primary text-white">
-                              {i18n._('sys.capture_settings.ai_filter_labels_all')}
-                            </span>
-                          ) : allowedLabels.map((l) => (
-                            <Button
-                              key={l}
-                              size="sm"
-                              variant="primary"
-                              onClick={() => {
-                                /* removing from the selection block */
-                                patch(
-'ai_filter_labels',
-                                  allowedLabels.filter((x) => x !== l).join(',')
-);
-                              }}
-                            >
-                              {l} ✕
-                            </Button>
-                          ))}
-                        </div>
-                        {/* collapsible candidate picker */}
-                        <button
-                          type="button"
-                          className="flex items-center gap-1 text-sm text-gray-600 w-fit"
-                          onClick={() => setLabelPickerOpen(o => !o)}
-                        >
-                          <SvgIcon
-                            icon="right"
-                            className={`h-3.5 w-3.5 transition-transform duration-200 ${
-                              labelPickerOpen ? 'rotate-90' : 'rotate-0'
-                            }`}
-                          />
-                          {i18n._('sys.capture_settings.ai_filter_labels_pick')}
-                        </button>
-                        {labelPickerOpen && (
-                          <div className="border border-gray-200 border-solid rounded-md p-2 flex flex-wrap gap-2 max-h-40 overflow-y-auto">
-                            <Button
-                              size="sm"
-                              variant={allowedLabels.length === 0 ? 'primary' : 'outline'}
-                              onClick={() => patch('ai_filter_labels', '')}
-                            >
-                              {i18n._('sys.capture_settings.ai_filter_labels_all')}
-                            </Button>
-                            {modelLabels.map((l) => (
-                              <Button
-                                key={l}
-                                size="sm"
-                                variant={allowedLabels.includes(l) ? 'primary' : 'outline'}
-                                onClick={() => {
-                                  const next = allowedLabels.includes(l)
-                                    ? allowedLabels.filter((x) => x !== l)
-                                    : [...allowedLabels, l];
-                                  patch('ai_filter_labels', next.join(','));
-                                }}
-                              >
-                                {l}
-                              </Button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  )}
+                  <Switch
+                    checked={captureStorageAi}
+                    onCheckedChange={setCaptureStorageAi}
+                  />
+                </div>
+                <Separator />
+              </>
+            )}
+            <div className="flex justify-between gap-4 items-center">
+              <div className="flex items-center gap-2">
+                <Label>{i18n._('sys.capture_settings.ai_filter_switch')}</Label>
+                <InfoTip text={i18n._('sys.capture_settings.ai_filter_enable_tip').toString()} />
               </div>
+              <Switch
+                checked={cfg.ai_filter_enable ?? false}
+                onCheckedChange={(v) => patch('ai_filter_enable', v)}
+              />
+            </div>
+            {cfg.ai_filter_enable && (
+              <>
+                <Separator />
+                <div className="w-full flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2">
+                    <Label>{i18n._('sys.capture_settings.ai_filter_threshold')}</Label>
+                    <InfoTip text={i18n._('sys.capture_settings.ai_filter_threshold_tip').toString()} />
+                  </div>
+                  <div className="flex items-center gap-2 flex-1">
+                    <Slider
+                      className="flex-1 min-w-16"
+                      value={cfg.ai_filter_threshold ?? 50}
+                      max={100}
+                      step={1}
+                      min={1}
+                      onChange={(value) => patch('ai_filter_threshold', value)}
+                    />
+                    <Input
+                      className="w-16"
+                      type="number"
+                      min={1}
+                      max={100}
+                      step={1}
+                      value={cfg.ai_filter_threshold ?? 50}
+                      onChange={(e) => {
+                        const v = parseInt((e.target as HTMLInputElement).value || '1', 10);
+                        patch('ai_filter_threshold', Math.min(100, Math.max(1, v)));
+                      }}
+                    />
+                  </div>
+                </div>
+                <Separator />
+                {/* Allowed result labels: the SELECTION lives in its own
+                 * block (chip click removes); the candidate list (80
+                 * classes on COCO models) collapses behind a toggle and
+                 * scrolls when open, so it never floods the page. */}
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-2">
+                    <Label>{i18n._('sys.capture_settings.ai_filter_labels')}</Label>
+                    <InfoTip text={i18n._('sys.capture_settings.ai_filter_labels_tip').toString()} />
+                  </div>
+                  <div className="border border-gray-200 border-solid rounded-md p-2 flex flex-wrap gap-2 items-center min-h-9">
+                    {allowedLabels.length === 0 ? (
+                      <span className="text-sm px-2 py-1 rounded-md bg-primary text-white">
+                        {i18n._('sys.capture_settings.ai_filter_labels_all')}
+                      </span>
+                    ) : allowedLabels.map((l) => (
+                      <Button
+                        key={l}
+                        size="sm"
+                        variant="primary"
+                        onClick={() => {
+                          patch(
+                            'ai_filter_labels',
+                            allowedLabels.filter((x) => x !== l).join(',')
+                          );
+                        }}
+                      >
+                        {l} ✕
+                      </Button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="flex items-center gap-1 text-sm text-gray-600 w-fit"
+                    onClick={() => setLabelPickerOpen(o => !o)}
+                  >
+                    <SvgIcon
+                      icon="right"
+                      className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                        labelPickerOpen ? 'rotate-90' : 'rotate-0'
+                      }`}
+                    />
+                    {i18n._('sys.capture_settings.ai_filter_labels_pick')}
+                  </button>
+                  {labelPickerOpen && (
+                    <div className="border border-gray-200 border-solid rounded-md p-2 flex flex-wrap gap-2 max-h-40 overflow-y-auto">
+                      <Button
+                        size="sm"
+                        variant={allowedLabels.length === 0 ? 'primary' : 'outline'}
+                        onClick={() => patch('ai_filter_labels', '')}
+                      >
+                        {i18n._('sys.capture_settings.ai_filter_labels_all')}
+                      </Button>
+                      {modelLabels.map((l) => (
+                        <Button
+                          key={l}
+                          size="sm"
+                          variant={allowedLabels.includes(l) ? 'primary' : 'outline'}
+                          onClick={() => {
+                            const next = allowedLabels.includes(l)
+                              ? allowedLabels.filter((x) => x !== l)
+                              : [...allowedLabels, l];
+                            patch('ai_filter_labels', next.join(','));
+                          }}
+                        >
+                          {l}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
             )}
           </div>
         )}
