@@ -564,6 +564,13 @@ int nm_wireless_update_scan_result(uint32_t timeout);
 /// @brief Update wireless scan result for specified interface
 int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout);
 
+/// @brief Like nm_wireless_update_scan_result_ex; full_channel selects softAP
+///        tear-down (1) vs same-channel keep-AP scan (0). HaLow ignores the flag.
+int nm_wireless_update_scan_result_mode(const char *if_name, uint32_t timeout, int full_channel);
+
+/// @brief Re-home WiFi softAP onto channel when UP and mismatched.
+int nm_wifi_ap_align_to_channel(uint8_t channel);
+
 /// @brief Print wireless scan result
 /// @param if_name Interface name (NULL for legacy Wi-Fi channel print)
 /// @param scan_result Scan result

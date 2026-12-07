@@ -158,11 +158,29 @@ static const communication_service_config_t default_config = {
 };
 
 static aicam_bool_t is_connected(const char *ssid, const char *bssid);
+static int is_known_network(const char *ssid, const char *bssid);
+static void scan_results_mark_known_from_db(void);
 static void add_known_network(const network_scan_result_t *network);
 static aicam_bool_t comm_should_scan_before_connect(void);
 static aicam_result_t wifi_refresh_scan_results(uint32_t timeout_ms);
+static aicam_result_t wifi_refresh_scan_results_mode(uint32_t timeout_ms, aicam_bool_t full_channel);
 static aicam_bool_t wifi_scan_contains_ssid(const char *ssid);
 static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connect);
+/* SoftAP must stay on the STA radio channel (SiWx917 concurrent). Keep web
+ * reachable with same-channel scans; a full-channel scan tears softAP down
+ * and must not run more often than COMM_WIFI_AP_TEAR_MIN_MS. */
+#define COMM_WIFI_AP_TEAR_MIN_MS (3u * 60u * 1000u)
+static uint32_t s_wifi_last_ap_tear_ms;
+static uint32_t s_wifi_outage_start_ms;
+/* Set by a user/API STA connect or cancel so an in-flight auto-reconnect
+ * aborts without stop_interface (which would kill the user's join). Cleared
+ * on IF_UP, or when the deadline elapses (failed join / cancel must not
+ * stick forever). */
+static volatile uint8_t s_wifi_user_op;
+static volatile uint32_t s_wifi_user_op_until_ms;
+/* try_connect_known_networks runs on startup / type-switch threads and must
+ * not look like a user op when it calls configure/start_interface. */
+static volatile uint8_t s_wifi_connect_internal;
 
 /* ==================== Network Interface Ready Callbacks ==================== */
 
@@ -364,10 +382,12 @@ static aicam_bool_t comm_should_scan_before_connect(void)
     return system_service_requires_time_optimized_mode(wakeup_source) ? AICAM_FALSE : AICAM_TRUE;
 }
 
-static aicam_result_t wifi_refresh_scan_results(uint32_t timeout_ms)
+static aicam_result_t wifi_refresh_scan_results_mode(uint32_t timeout_ms, aicam_bool_t full_channel)
 {
-    if (nm_wireless_update_scan_result(timeout_ms) != 0) {
-        LOG_SVC_WARN("WiFi scan failed or timed out");
+    if (nm_wireless_update_scan_result_mode(NETIF_NAME_WIFI_STA, timeout_ms,
+                                            full_channel ? 1 : 0) != 0) {
+        LOG_SVC_WARN("WiFi %s scan failed or timed out",
+                     full_channel ? "full-channel" : "same-channel");
         return AICAM_ERROR;
     }
 
@@ -392,10 +412,103 @@ static aicam_result_t wifi_refresh_scan_results(uint32_t timeout_ms)
         result->connected = AICAM_FALSE;
         result->is_known = AICAM_FALSE;
         result->last_connected_time = 0;
+        result->password[0] = '\0';
         g_communication_service.scan_result_count++;
     }
+    scan_results_mark_known_from_db();
     return AICAM_OK;
 }
+
+static aicam_result_t wifi_refresh_scan_results(uint32_t timeout_ms)
+{
+    return wifi_refresh_scan_results_mode(timeout_ms, AICAM_TRUE);
+}
+
+/* Prefer the most recently connected known network (saved channel for softAP align). */
+static const network_scan_result_t *wifi_last_known_network(void)
+{
+    const network_scan_result_t *best = NULL;
+    for (uint32_t i = 0; i < g_communication_service.known_network_count; i++) {
+        const network_scan_result_t *n = &g_communication_service.known_networks[i];
+        if (best == NULL || n->last_connected_time > best->last_connected_time) {
+            best = n;
+        }
+    }
+    return best;
+}
+
+static aicam_bool_t wifi_ap_tear_allowed(void)
+{
+    uint32_t now = osKernelGetTickCount();
+    if (s_wifi_last_ap_tear_ms != 0 &&
+        (now - s_wifi_last_ap_tear_ms) < COMM_WIFI_AP_TEAR_MIN_MS) {
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+}
+
+/* Full-channel (AP-down) scan: not in the first 3 min of an outage, and at
+ * most once every COMM_WIFI_AP_TEAR_MIN_MS thereafter. */
+static aicam_bool_t wifi_should_full_scan(void)
+{
+    uint32_t now = osKernelGetTickCount();
+
+    if (!wifi_ap_tear_allowed()) {
+        return AICAM_FALSE;
+    }
+    if (s_wifi_last_ap_tear_ms != 0) {
+        return AICAM_TRUE;
+    }
+    if (s_wifi_outage_start_ms != 0 &&
+        (now - s_wifi_outage_start_ms) >= COMM_WIFI_AP_TEAR_MIN_MS) {
+        return AICAM_TRUE;
+    }
+    return AICAM_FALSE;
+}
+
+static void wifi_note_ap_tear(void)
+{
+    s_wifi_last_ap_tear_ms = osKernelGetTickCount();
+}
+
+static void wifi_align_ap_to_last_known(void)
+{
+    const network_scan_result_t *last = wifi_last_known_network();
+    netif_info_t ap_info;
+    uint8_t cur_ch = 0;
+
+    if (last == NULL || last->channel < 1 || last->channel > 14) {
+        return;
+    }
+    if (nm_get_netif_state(NETIF_NAME_WIFI_AP) != NETIF_STATE_UP) {
+        (void)nm_wifi_ap_align_to_channel((uint8_t)last->channel);
+        return;
+    }
+    memset(&ap_info, 0, sizeof(ap_info));
+    if (nm_get_netif_info(NETIF_NAME_WIFI_AP, &ap_info) == AICAM_OK) {
+        cur_ch = (uint8_t)ap_info.wireless_cfg.channel;
+    }
+    if (cur_ch == (uint8_t)last->channel) {
+        return;
+    }
+    /* Aligning restarts softAP — respect the same 3-minute tear budget. */
+    if (!wifi_ap_tear_allowed()) {
+        LOG_SVC_INFO("softAP align to ch%u deferred (AP tear budget)",
+                     (unsigned)last->channel);
+        return;
+    }
+    int ret = nm_wifi_ap_align_to_channel((uint8_t)last->channel);
+    if (ret != 0) {
+        LOG_SVC_WARN("softAP align to ch%u failed: %d", (unsigned)last->channel, ret);
+    } else {
+        wifi_note_ap_tear();
+    }
+}
+
+static void wifi_note_user_sta_op(void);
+static void wifi_user_op_clear(void);
+static aicam_bool_t wifi_user_op_active(void);
+static void comm_note_user_netif_op(const char *if_name);
 
 static aicam_bool_t wifi_scan_contains_ssid(const char *ssid)
 {
@@ -417,10 +530,14 @@ static aicam_bool_t wifi_scan_contains_ssid(const char *ssid)
  */
 static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connect)
 {
+    aicam_result_t final_ret;
+
     if (g_communication_service.known_network_count == 0) {
         LOG_SVC_INFO("No known networks to connect");
         return AICAM_ERROR_NOT_FOUND;
     }
+    /* All configure/start calls below are service-driven, not user/API. */
+    s_wifi_connect_internal++;
     
     // Check if wakeup source requires time-optimized mode - only enable fast connection for time-optimized wakeup
     // This indicates low power mode with scheduled wakeup, where fast connection is critical
@@ -433,7 +550,8 @@ static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connec
 
     if (scan_before_connect) {
         if (wifi_refresh_scan_results(3000U) != AICAM_OK) {
-            return AICAM_ERROR;
+            final_ret = AICAM_ERROR;
+            goto out;
         }
     }
     
@@ -527,7 +645,8 @@ static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connec
                         if (communication_is_interface_connected(NETIF_NAME_WIFI_STA)) {
                             LOG_SVC_INFO("RTC wakeup: successfully connected to last network: %s (%s)", 
                                         last_connected->ssid, last_connected->bssid);
-                            return AICAM_OK;
+                            final_ret = AICAM_OK;
+                            goto out;
                         }
                         osDelay(100);
                     }
@@ -540,27 +659,51 @@ static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connec
         }
     }
     
+    aicam_bool_t saw_driver_busy = AICAM_FALSE;
+
     // Try to connect to each known network in order
     for (uint32_t i = 0; i < g_communication_service.known_network_count; i++) {
         uint32_t idx = sorted_indices[i];
         network_scan_result_t *known = &g_communication_service.known_networks[idx];
+        int32_t best_scan = -1;
 
         if (scan_before_connect && !wifi_scan_contains_ssid(known->ssid)) {
             LOG_SVC_INFO("WiFi SSID \"%s\" not in scan, skip", known->ssid);
             continue;
         }
+        if (sl_net_wifi_is_recovering()) {
+            LOG_SVC_INFO("WiFi connect aborted: firmware recovery in progress");
+            final_ret = AICAM_ERROR_BUSY;
+            goto out;
+        }
+
+        /* Prefer exact BSSID from the fresh scan; else strongest RSSI for SSID. */
+        for (uint32_t j = 0; j < g_communication_service.scan_result_count; j++) {
+            network_scan_result_t *scan = &g_communication_service.scan_results[j];
+            if (strcmp(scan->ssid, known->ssid) != 0) {
+                continue;
+            }
+            if (strcmp(scan->bssid, known->bssid) == 0) {
+                best_scan = (int32_t)j;
+                break;
+            }
+            if (best_scan < 0 ||
+                scan->rssi > g_communication_service.scan_results[best_scan].rssi) {
+                best_scan = (int32_t)j;
+            }
+        }
+        if (best_scan >= 0) {
+            network_scan_result_t *scan = &g_communication_service.scan_results[best_scan];
+            memcpy(known->bssid, scan->bssid, sizeof(known->bssid));
+            known->rssi = scan->rssi;
+            known->channel = scan->channel;
+        } else if (scan_before_connect) {
+            LOG_SVC_INFO("WiFi SSID \"%s\" has no usable scan BSSID, skip", known->ssid);
+            continue;
+        }
         
         LOG_SVC_INFO("Trying to connect to: %s (%s), RSSI: %d dBm, Last connected: %u", 
                     known->ssid, known->bssid, known->rssi, known->last_connected_time);
-
-        // try to update BSSID with latest scan result, but even if not found, use known information to connect
-        for(uint32_t j = 0; j < g_communication_service.scan_result_count; j++) {
-            LOG_SVC_DEBUG("Scan result: %s (%s)", g_communication_service.scan_results[j].ssid, g_communication_service.scan_results[j].bssid);
-            if (strcmp(g_communication_service.scan_results[j].ssid, known->ssid) == 0) {
-                memcpy(known->bssid, g_communication_service.scan_results[j].bssid, sizeof(known->bssid));
-                break;
-            }
-        }
 
         unsigned int bssid_bytes[6];
         if (sscanf(known->bssid, "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -582,7 +725,13 @@ static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connec
         sta_config.wireless_cfg.channel = known->channel;
         sta_config.wireless_cfg.security = known->security;
         sta_config.ip_mode = NETIF_IP_MODE_DHCP;
-        
+
+        if (wifi_user_op_active()) {
+            LOG_SVC_INFO("Auto connect aborted: user STA op in progress");
+            final_ret = AICAM_ERROR_BUSY;
+            goto out;
+        }
+
         aicam_result_t result = communication_configure_interface(NETIF_NAME_WIFI_STA, &sta_config);
         
         if (result == AICAM_OK) {
@@ -590,23 +739,53 @@ static aicam_result_t try_connect_known_networks(aicam_bool_t scan_before_connec
             uint64_t start_time = rtc_get_uptime_ms();
             
             while ((rtc_get_uptime_ms() - start_time) < timeout_ms) {
+                if (wifi_user_op_active()) {
+                    LOG_SVC_INFO("Auto connect aborted during wait: user STA op");
+                    final_ret = AICAM_ERROR_BUSY;
+                    goto out;
+                }
                 if (communication_is_interface_connected(NETIF_NAME_WIFI_STA)) {
                     LOG_SVC_INFO("Successfully connected to: %s (%s)", known->ssid, known->bssid);
-                    return AICAM_OK;
+                    final_ret = AICAM_OK;
+                    goto out;
                 }
                 osDelay(100);
+            }
+
+            if (wifi_user_op_active()) {
+                final_ret = AICAM_ERROR_BUSY;
+                goto out;
+            }
+            if (communication_is_interface_connected(NETIF_NAME_WIFI_STA)) {
+                final_ret = AICAM_OK;
+                goto out;
             }
             
             LOG_SVC_WARN("Connection timeout for: %s (%s)", known->ssid, known->bssid);
             communication_stop_interface(NETIF_NAME_WIFI_STA);
         } else {
+            /* SL_STATUS_BUSY (0x4) while firmware recovery / driver mutex held
+             * — do not collapse this into NOT_FOUND/"no credentials". */
+            if (result == AICAM_ERROR_BUSY || (int)result == 0x4) {
+                saw_driver_busy = AICAM_TRUE;
+            }
             LOG_SVC_ERROR("Failed to configure interface for: %s (%s), error: %d", 
                          known->ssid, known->bssid, result);
         }
     }
     
+    if (saw_driver_busy) {
+        LOG_SVC_INFO("WiFi connect deferred: driver busy (e.g. firmware recovery)");
+        final_ret = AICAM_ERROR_BUSY;
+        goto out;
+    }
     LOG_SVC_INFO("Failed to connect to any known network");
-    return AICAM_ERROR_NOT_FOUND;
+    final_ret = AICAM_ERROR_NOT_FOUND;
+out:
+    if (s_wifi_connect_internal > 0) {
+        s_wifi_connect_internal--;
+    }
+    return final_ret;
 }
 
 static void background_scan_task(void *argument)
@@ -707,6 +886,9 @@ static void comm_link_monitor_arm_boot_retry(const char *if_name, aicam_bool_t a
     m->retry_count = 0;
     /* not immediately: the module that just failed gets one interval */
     m->next_retry_ms = osKernelGetTickCount() + g_communication_service.config.reconnect_interval_ms;
+    if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 && s_wifi_outage_start_ms == 0) {
+        s_wifi_outage_start_ms = osKernelGetTickCount();
+    }
     communication_service_unlock();
     LOG_SVC_INFO("Boot retry armed for %s (every %u ms%s)",
                  if_name, g_communication_service.config.reconnect_interval_ms,
@@ -784,6 +966,71 @@ static comm_link_monitor_t *comm_link_monitor_find(const char *if_name)
     return NULL;
 }
 
+static void wifi_user_op_clear(void)
+{
+    s_wifi_user_op = 0;
+    s_wifi_user_op_until_ms = 0;
+}
+
+static aicam_bool_t wifi_user_op_active(void)
+{
+    uint32_t now;
+
+    if (!s_wifi_user_op) {
+        return AICAM_FALSE;
+    }
+    now = osKernelGetTickCount();
+    if ((int32_t)(now - s_wifi_user_op_until_ms) >= 0) {
+        wifi_user_op_clear();
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+}
+
+/* User/API is taking over a netif: pause auto-retry. For WiFi STA also set
+ * s_wifi_user_op so an in-flight try_connect exits without stop_interface. */
+static void comm_note_user_netif_op(const char *if_name)
+{
+    uint32_t hold_ms;
+
+    if (if_name == NULL) return;
+    if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
+        hold_ms = g_communication_service.config.connection_timeout_ms;
+        if (hold_ms < 3000U) {
+            hold_ms = 3000U;
+        }
+        s_wifi_user_op = 1;
+        s_wifi_user_op_until_ms = osKernelGetTickCount() + hold_ms;
+    }
+    communication_service_lock();
+    for (int i = 0; i < MAX_NETWORK_INTERFACES; i++) {
+        if (s_link_monitors[i].if_name != NULL &&
+            strcmp(s_link_monitors[i].if_name, if_name) == 0) {
+            s_link_monitors[i].link_lost = AICAM_FALSE;
+            s_link_monitors[i].boot_retry = AICAM_FALSE;
+            break;
+        }
+    }
+    communication_service_unlock();
+}
+
+static aicam_bool_t comm_if_auto_reconnect_active_locked(const char *if_name)
+{
+    for (int i = 0; i < MAX_NETWORK_INTERFACES; i++) {
+        if (s_link_monitors[i].if_name != NULL &&
+            strcmp(s_link_monitors[i].if_name, if_name) == 0) {
+            return (s_link_monitors[i].link_lost || s_link_monitors[i].boot_retry)
+                       ? AICAM_TRUE : AICAM_FALSE;
+        }
+    }
+    return AICAM_FALSE;
+}
+
+static void wifi_note_user_sta_op(void)
+{
+    comm_note_user_netif_op(NETIF_NAME_WIFI_STA);
+}
+
 /* Runs in the reporting driver's context (SDK event thread, W5500 ISR thread,
  * USB thread...): only flip flags under the service lock and poke the
  * reconnect task — no netif calls and no waits here (see the callback
@@ -806,6 +1053,11 @@ static void comm_netif_event_cb(const char *if_name, netif_event_id_t event,
                 m->link_lost = AICAM_FALSE;
                 m->boot_retry = AICAM_FALSE;
                 m->retry_count = 0;
+                if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
+                    wifi_user_op_clear();
+                    s_wifi_last_ap_tear_ms = 0;
+                    s_wifi_outage_start_ms = 0;
+                }
                 break;
             case NETIF_EVT_IF_DOWN:
                 if (osThreadGetId() == g_communication_service.reconnect_task_id &&
@@ -824,6 +1076,9 @@ static void comm_netif_event_cb(const char *if_name, netif_event_id_t event,
                 break;
             case NETIF_EVT_LINK_DOWN:
                 if (!m->user_down) {
+                    if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 && !m->link_lost) {
+                        s_wifi_outage_start_ms = osKernelGetTickCount();
+                    }
                     m->link_lost = AICAM_TRUE;
                     m->next_retry_ms = 0;   // first retry immediately
                     kick = AICAM_TRUE;
@@ -847,10 +1102,47 @@ static void comm_netif_event_cb(const char *if_name, netif_event_id_t event,
 static aicam_result_t comm_reconnect_one(const char *if_name)
 {
     if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
-        /* Direct connect (no scan first): after a transient drop the AP is
-         * usually still in range; on failure try_connect walks the rest of
-         * the known networks itself. */
-        return try_connect_known_networks(AICAM_FALSE);
+        /* Align softAP (budgeted) then same-channel scan; full-channel scan
+         * that tears softAP is allowed at most once per COMM_WIFI_AP_TEAR_MIN_MS. */
+        comm_link_monitor_t *m = comm_link_monitor_find(if_name);
+        uint32_t attempt = (m != NULL) ? (m->retry_count + 1U) : 1U;
+        aicam_bool_t full_scan = wifi_should_full_scan();
+
+        if (wifi_user_op_active()) {
+            LOG_SVC_INFO("WiFi auto reconnect skipped: user STA op in progress");
+            return AICAM_ERROR_BUSY;
+        }
+        /* Firmware recovery owns STA/AP until it finishes re-init. LINK_DOWN
+         * at recovery start would otherwise race us into CFG → SL_STATUS_BUSY
+         * and a bogus "gave up". Defer until recovering clears; recovery's
+         * own LINK_UP (success) or the still-armed link_lost (failure) takes
+         * it from there. */
+        if (sl_net_wifi_is_recovering()) {
+            LOG_SVC_INFO("WiFi auto reconnect deferred: firmware recovery in progress");
+            return AICAM_ERROR_BUSY;
+        }
+
+        wifi_align_ap_to_last_known();
+        LOG_SVC_INFO("WiFi reconnect scan: %s (attempt %u)",
+                     full_scan ? "full-channel" : "same-channel",
+                     (unsigned)attempt);
+        (void)wifi_refresh_scan_results_mode(3000U, full_scan);
+        /* Budget after the tear/scan attempt — a failed scan that still
+         * bounced softAP must not be free to tear again immediately. */
+        if (full_scan) {
+            wifi_note_ap_tear();
+        }
+        if (wifi_user_op_active()) {
+            return AICAM_ERROR_BUSY;
+        }
+        if (sl_net_wifi_is_recovering()) {
+            LOG_SVC_INFO("WiFi auto reconnect deferred: firmware recovery started during scan");
+            return AICAM_ERROR_BUSY;
+        }
+        /* Scan just ran above: only join SSIDs that are visible. Blind joins
+         * (scan_before_connect=FALSE) produce 0x10003 storms and burn the
+         * round interval on APs that are not there. */
+        return try_connect_known_networks(AICAM_TRUE);
     }
 #if NETIF_ETH_WAN_IS_ENABLE
     if (strcmp(if_name, NETIF_NAME_ETH_WAN) == 0) {
@@ -947,6 +1239,21 @@ static void netif_reconnect_task(void *argument)
                 m->link_lost = AICAM_FALSE;
                 m->boot_retry = AICAM_FALSE;
                 LOG_SVC_WARN("Auto reconnect: %s gave up (unavailable)", m->if_name);
+            } else if (ret == AICAM_ERROR_BUSY && wifi_user_op_active() &&
+                       strcmp(m->if_name, NETIF_NAME_WIFI_STA) == 0) {
+                /* User/API took over STA: drop retry so we do not spin every
+                 * poll interval until IF_UP. A later real LINK_DOWN re-arms. */
+                m->link_lost = AICAM_FALSE;
+                m->boot_retry = AICAM_FALSE;
+                LOG_SVC_INFO("Auto reconnect: %s yielded to user STA op", m->if_name);
+            } else if (ret == AICAM_ERROR_BUSY && (m->link_lost || m->boot_retry)) {
+                /* Driver busy / firmware recovery — keep armed, try again later. */
+                m->retry_count++;
+                m->next_retry_ms = osKernelGetTickCount() +
+                                   g_communication_service.config.reconnect_interval_ms;
+                LOG_SVC_INFO("Auto reconnect: %s busy, next try in %u ms",
+                             m->if_name,
+                             g_communication_service.config.reconnect_interval_ms);
             } else if (m->link_lost || m->boot_retry) {
                 /* Still armed (a user IF_DOWN during the blocking attempt
                  * clears both and ends the retry). */
@@ -1051,54 +1358,85 @@ static aicam_result_t update_interface_list(void)
 }
 
 /**
- * @brief Check if a network is known (previously connected)
+ * @brief Known-network identity is SSID (credentials), not BSSID.
+ * BSSID is a last-seen hint — phone hotspots change it every enable.
+ * @param bssid unused, kept for call-site compatibility
  */
 static int is_known_network(const char *ssid, const char *bssid)
 {
-    if (!ssid || !bssid) return -1;
+    (void)bssid;
+    if (!ssid || ssid[0] == '\0') return -1;
 
-    //LOG_SVC_DEBUG("Checking if known network: %s (%s)", ssid, bssid);
-    
     for (uint32_t i = 0; i < g_communication_service.known_network_count; i++) {
-        network_scan_result_t *known = &g_communication_service.known_networks[i];
-        LOG_SVC_DEBUG("Known network: %s (%s)", known->ssid, known->bssid);
-        if (strcmp(known->ssid, ssid) == 0 && strcmp(known->bssid, bssid) == 0) {
-            LOG_SVC_DEBUG("Known network found: %s (%s)", ssid, bssid);
-            //g_communication_service.known_networks[i].connected = AICAM_TRUE;
-            return i;
+        if (strcmp(g_communication_service.known_networks[i].ssid, ssid) == 0) {
+            return (int)i;
         }
     }
     return -1;
 }
 
+/* Re-stamp scan_results[].is_known from the known DB (SSID).
+ * Reconnect/cancel can leave the cache with is_known=false even though
+ * NVS still has the entry — classification reads the flag, not the DB. */
+static void scan_results_mark_known_from_db(void)
+{
+    for (uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
+        network_scan_result_t *scan = &g_communication_service.scan_results[i];
+        int idx = is_known_network(scan->ssid, scan->bssid);
+        scan->is_known = (idx >= 0) ? AICAM_TRUE : AICAM_FALSE;
+        if (idx >= 0) {
+            network_scan_result_t *known = &g_communication_service.known_networks[idx];
+            known->rssi = scan->rssi;
+            known->channel = scan->channel;
+            /* Refresh last-seen BSSID so the next join targets the live AP. */
+            if (scan->bssid[0] != '\0') {
+                memcpy(known->bssid, scan->bssid, sizeof(known->bssid));
+            }
+        }
+    }
+}
+
 /**
- * @brief Add connected network to known networks database
+ * @brief Add connected network to known networks database (one entry per SSID).
  */
 static void add_known_network(const network_scan_result_t *network)
 {
-    if (!network || g_communication_service.known_network_count >= MAX_KNOWN_NETWORKS) return;
-    
-    // Check if already exists
-    int known_index = is_known_network(network->ssid, network->bssid);
+    int known_index;
+
+    if (!network || network->ssid[0] == '\0') return;
+
+    known_index = is_known_network(network->ssid, network->bssid);
     if (known_index >= 0) {
-        g_communication_service.known_networks[known_index].connected = network->connected;
-        g_communication_service.known_networks[known_index].rssi = network->rssi;
-        g_communication_service.known_networks[known_index].channel = network->channel;
-        g_communication_service.known_networks[known_index].security = network->security;
-        strncpy(g_communication_service.known_networks[known_index].password, network->password, sizeof(g_communication_service.known_networks[known_index].password) - 1);
-    }
-    else {
-        LOG_SVC_DEBUG("Add known network: %s (%s)", network->ssid, network->bssid);
-        if (g_communication_service.known_network_count  == MAX_KNOWN_NETWORKS) {
-            for(uint32_t i = 0; i < MAX_KNOWN_NETWORKS - 1; i++) {
-                memcpy(&g_communication_service.known_networks[i], &g_communication_service.known_networks[i + 1], sizeof(network_scan_result_t));
+        network_scan_result_t *known = &g_communication_service.known_networks[known_index];
+        known->connected = network->connected;
+        known->rssi = network->rssi;
+        known->channel = network->channel;
+        known->security = network->security;
+        known->last_connected_time = rtc_get_timeStamp();
+        if (network->bssid[0] != '\0') {
+            memcpy(known->bssid, network->bssid, sizeof(known->bssid));
+        }
+        if (network->password[0] != '\0') {
+            strncpy(known->password, network->password, sizeof(known->password) - 1);
+            known->password[sizeof(known->password) - 1] = '\0';
+        }
+        LOG_SVC_DEBUG("Update known network: %s (%s)", known->ssid, known->bssid);
+    } else {
+        if (g_communication_service.known_network_count >= MAX_KNOWN_NETWORKS) {
+            /* Drop oldest slot to make room. */
+            for (uint32_t i = 0; i < MAX_KNOWN_NETWORKS - 1; i++) {
+                memcpy(&g_communication_service.known_networks[i],
+                       &g_communication_service.known_networks[i + 1],
+                       sizeof(network_scan_result_t));
             }
-            memcpy(&g_communication_service.known_networks[MAX_KNOWN_NETWORKS - 1], network, sizeof(network_scan_result_t));
-            g_communication_service.known_network_count--;
+            g_communication_service.known_network_count = MAX_KNOWN_NETWORKS - 1;
+            memset(&g_communication_service.known_networks[MAX_KNOWN_NETWORKS - 1],
+                   0, sizeof(network_scan_result_t));
         }
 
-        // Add to known networks, deep copy
-        network_scan_result_t *known = &g_communication_service.known_networks[g_communication_service.known_network_count];
+        network_scan_result_t *known =
+            &g_communication_service.known_networks[g_communication_service.known_network_count];
+        memset(known, 0, sizeof(*known));
         strncpy(known->ssid, network->ssid, sizeof(known->ssid) - 1);
         strncpy(known->bssid, network->bssid, sizeof(known->bssid) - 1);
         known->rssi = network->rssi;
@@ -1108,141 +1446,106 @@ static void add_known_network(const network_scan_result_t *network)
         known->is_known = AICAM_TRUE;
         known->last_connected_time = rtc_get_timeStamp();
         strncpy(known->password, network->password, sizeof(known->password) - 1);
-        LOG_SVC_DEBUG("Add known network: %s (%s), password: %s", network->ssid, network->bssid, known->password);
+        LOG_SVC_DEBUG("Add known network: %s (%s)", known->ssid, known->bssid);
         g_communication_service.known_network_count++;
-    }    
-    
+    }
 
-    //update scan result
-    for(uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
-        if (strcmp(g_communication_service.scan_results[i].ssid, network->ssid) == 0 && strcmp(g_communication_service.scan_results[i].bssid, network->bssid) == 0) {
-            g_communication_service.scan_results[i].is_known = AICAM_TRUE;
-            g_communication_service.scan_results[i].connected = AICAM_TRUE;
-            g_communication_service.scan_results[i].security = network->security;
-            g_communication_service.scan_results[i].channel = network->channel;
-            g_communication_service.scan_results[i].rssi = network->rssi;
-            if(strlen(network->password) > 0) {
-                strncpy(g_communication_service.scan_results[i].password, network->password, sizeof(g_communication_service.scan_results[i].password) - 1);
+    /* Same SSID under any BSSID counts as known / connected in the scan cache. */
+    for (uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
+        network_scan_result_t *scan = &g_communication_service.scan_results[i];
+        if (strcmp(scan->ssid, network->ssid) == 0) {
+            scan->is_known = AICAM_TRUE;
+            scan->connected = (strcmp(scan->bssid, network->bssid) == 0) ? network->connected
+                                                                         : AICAM_FALSE;
+            scan->security = network->security;
+            if (network->password[0] != '\0') {
+                strncpy(scan->password, network->password, sizeof(scan->password) - 1);
             }
-            else {
-                strncpy(g_communication_service.scan_results[i].password, "", sizeof(g_communication_service.scan_results[i].password) - 1);
+            if (scan->connected) {
+                scan->channel = network->channel;
+                scan->rssi = network->rssi;
+                scan->last_connected_time = rtc_get_timeStamp();
             }
-            g_communication_service.scan_results[i].last_connected_time = rtc_get_timeStamp();
-            break;
-        }
-        else {
-            if(g_communication_service.scan_results[i].connected == AICAM_TRUE) {
-                //set connected to false
-                g_communication_service.scan_results[i].connected = AICAM_FALSE;
-            }
+        } else if (scan->connected) {
+            scan->connected = AICAM_FALSE;
         }
     }
+
     if (g_communication_service.config.enable_debug) {
-        LOG_SVC_DEBUG("Added known network: %s (%s)", network->ssid, network->bssid);
+        LOG_SVC_DEBUG("Known network upsert: %s (%s), count=%u",
+                      network->ssid, network->bssid,
+                      g_communication_service.known_network_count);
     }
-    
-    // Save to NVS
+
     save_known_networks_to_nvs();
 }
 
 /**
- * @brief Delete network from known networks database
+ * @brief Delete network from known networks database (by SSID).
  */
 static void delete_known_network(const char *ssid, const char *bssid)
 {
-    if (!ssid || !bssid) return;
-    
-    LOG_SVC_INFO("Deleting known network: %s (%s)", ssid, bssid);
+    int found_index;
 
-    // Check if currently connected to this network
-    aicam_bool_t was_connected = is_connected(ssid, bssid);
-    
-    // Disconnect from network if currently connected
-    if (was_connected) {
-        LOG_SVC_INFO("Disconnecting from network: %s (%s)", ssid, bssid);
+    if (!ssid || ssid[0] == '\0') return;
+
+    LOG_SVC_INFO("Deleting known network: %s (%s)", ssid, bssid ? bssid : "-");
+
+    if (is_connected(ssid, bssid)) {
+        LOG_SVC_INFO("Disconnecting from network: %s", ssid);
         aicam_result_t disconnect_result = communication_stop_interface(NETIF_NAME_WIFI_STA);
         if (disconnect_result != AICAM_OK) {
             LOG_SVC_ERROR("Failed to disconnect from network: %d", disconnect_result);
-        } else {
-            LOG_SVC_INFO("Successfully disconnected from network: %s (%s)", ssid, bssid);
         }
     }
 
-    // Update scan results to mark as unknown
-    for(uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
-        if (strcmp(g_communication_service.scan_results[i].ssid, ssid) == 0 && 
-            strcmp(g_communication_service.scan_results[i].bssid, bssid) == 0) {
+    for (uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
+        if (strcmp(g_communication_service.scan_results[i].ssid, ssid) == 0) {
             g_communication_service.scan_results[i].is_known = AICAM_FALSE;
             g_communication_service.scan_results[i].connected = AICAM_FALSE;
             g_communication_service.scan_results[i].last_connected_time = 0;
-            LOG_SVC_DEBUG("Updated scan result for network: %s (%s)", ssid, bssid);
-            break;
         }
     }
 
-    // Remove from known networks array
-    int found_index = -1;
-    for (uint32_t i = 0; i < g_communication_service.known_network_count; i++) {
-        if (strcmp(g_communication_service.known_networks[i].ssid, ssid) == 0 && 
-            strcmp(g_communication_service.known_networks[i].bssid, bssid) == 0) {
-            found_index = i;
-            break;
-        }
-    }
-    
+    found_index = is_known_network(ssid, bssid);
     if (found_index >= 0) {
-        // Shift remaining networks to fill the gap
-        for (uint32_t i = found_index; i < g_communication_service.known_network_count - 1; i++) {
-            memcpy(&g_communication_service.known_networks[i], 
-                   &g_communication_service.known_networks[i + 1], 
+        for (uint32_t i = (uint32_t)found_index; i + 1 < g_communication_service.known_network_count; i++) {
+            memcpy(&g_communication_service.known_networks[i],
+                   &g_communication_service.known_networks[i + 1],
                    sizeof(network_scan_result_t));
         }
-        
-        // Clear the last entry and decrement count
-        memset(&g_communication_service.known_networks[g_communication_service.known_network_count - 1], 
+        memset(&g_communication_service.known_networks[g_communication_service.known_network_count - 1],
                0, sizeof(network_scan_result_t));
         g_communication_service.known_network_count--;
-        
-        LOG_SVC_INFO("Removed network from known networks list: %s (%s)", ssid, bssid);
+        LOG_SVC_INFO("Removed known network SSID: %s (count=%u)",
+                     ssid, g_communication_service.known_network_count);
     } else {
-        LOG_SVC_WARN("Network not found in known networks list: %s (%s)", ssid, bssid);
+        LOG_SVC_WARN("Known network SSID not found: %s", ssid);
     }
 
-    if (g_communication_service.config.enable_debug) {
-        LOG_SVC_DEBUG("Deleted known network: %s (%s), was_connected: %s, known_count: %u", 
-                     ssid, bssid, was_connected ? "true" : "false", 
-                     g_communication_service.known_network_count);
-    }
-    
-    // Save to NVS
     save_known_networks_to_nvs();
 }
 
 /**
- * @brief Check if a network is connected
+ * @brief Check if STA is connected to this SSID (BSSID may have rotated).
  */
 static aicam_bool_t is_connected(const char *ssid, const char *bssid)
 {
-    //get netif state
-    netif_state_t state = nm_get_netif_state(NETIF_NAME_WIFI_STA);
-    if (state == NETIF_STATE_DOWN) {
+    netif_state_t state;
+    netif_info_t netif_info;
+
+    (void)bssid;
+    if (!ssid || ssid[0] == '\0') return AICAM_FALSE;
+
+    state = nm_get_netif_state(NETIF_NAME_WIFI_STA);
+    if (state != NETIF_STATE_UP) {
         return AICAM_FALSE;
     }
 
-    //get netif info
-    netif_info_t netif_info;
-    nm_get_netif_info(NETIF_NAME_WIFI_STA, &netif_info);
-    char bssid_str[18];
-    snprintf(bssid_str, sizeof(bssid_str), "%02X:%02X:%02X:%02X:%02X:%02X",
-             netif_info.wireless_cfg.bssid[0], netif_info.wireless_cfg.bssid[1],
-             netif_info.wireless_cfg.bssid[2], netif_info.wireless_cfg.bssid[3],
-             netif_info.wireless_cfg.bssid[4], netif_info.wireless_cfg.bssid[5]);
-    LOG_SVC_DEBUG("Netif info: %s (%s)", netif_info.wireless_cfg.ssid, bssid_str);
-    LOG_SVC_DEBUG("Checking if connected: %s (%s)", ssid, bssid);
-    if (strcmp(netif_info.wireless_cfg.ssid, ssid) == 0 && strcmp(bssid_str, bssid) == 0) {
-        return AICAM_TRUE;
+    if (nm_get_netif_info(NETIF_NAME_WIFI_STA, &netif_info) != 0) {
+        return AICAM_FALSE;
     }
-    return AICAM_FALSE;
+    return (strcmp(netif_info.wireless_cfg.ssid, ssid) == 0) ? AICAM_TRUE : AICAM_FALSE;
 }
 
 
@@ -1272,31 +1575,13 @@ static void network_scan_callback(int result, wireless_scan_result_t *scan_resul
         result->channel = scan_result->scan_info[i].channel;
         result->security = (wireless_security_t)scan_result->scan_info[i].security;
         result->connected = is_connected(result->ssid, result->bssid);
-        
-        // Classify as known or unknown network
-        result->is_known = is_known_network(result->ssid, result->bssid) == -1 ? AICAM_FALSE : AICAM_TRUE;
+        result->is_known = AICAM_FALSE;
         result->last_connected_time = 0; // Will be updated when connected
+        result->password[0] = '\0';
         
         g_communication_service.scan_result_count++;
     }
-    
-    // Update known networks RSSI from scan results
-    for (uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
-        network_scan_result_t *scan = &g_communication_service.scan_results[i];
-        for (uint32_t j = 0; j < g_communication_service.known_network_count; j++) {
-            network_scan_result_t *known = &g_communication_service.known_networks[j];
-            if (strcmp(scan->ssid, known->ssid) == 0 && strcmp(scan->bssid, known->bssid) == 0) {
-                // Update RSSI and channel info
-                known->rssi = scan->rssi;
-                known->channel = scan->channel;
-                if (g_communication_service.config.enable_debug) {
-                    LOG_SVC_DEBUG("Updated known network RSSI: %s (%s) -> %d dBm", 
-                                 known->ssid, known->bssid, known->rssi);
-                }
-                break;
-            }
-        }
-    }
+    scan_results_mark_known_from_db();
     
     g_communication_service.scan_in_progress = AICAM_FALSE;
     g_communication_service.stats.network_scans++;
@@ -1895,6 +2180,134 @@ aicam_bool_t communication_is_interface_connected(const char *if_name)
     return status.connected;
 }
 
+aicam_bool_t communication_if_is_auto_reconnecting(const char *if_name)
+{
+    aicam_bool_t active;
+
+    if (!if_name || !g_communication_service.initialized) {
+        return AICAM_FALSE;
+    }
+    communication_service_lock();
+    active = comm_if_auto_reconnect_active_locked(if_name);
+    communication_service_unlock();
+    return active;
+}
+
+aicam_bool_t communication_type_is_auto_reconnecting(communication_type_t type)
+{
+    if (!g_communication_service.initialized) {
+        return AICAM_FALSE;
+    }
+    switch (type) {
+        case COMM_TYPE_WIFI:
+            return communication_if_is_auto_reconnecting(NETIF_NAME_WIFI_STA);
+#if NETIF_WIFI_HALOW_IS_ENABLE
+        case COMM_TYPE_HALOW:
+            return communication_if_is_auto_reconnecting(NETIF_NAME_WIFI_HALOW);
+#endif
+        case COMM_TYPE_CELLULAR: {
+            aicam_bool_t active = AICAM_FALSE;
+#if NETIF_4G_CAT1_IS_ENABLE
+            active = communication_if_is_auto_reconnecting(NETIF_NAME_4G_CAT1);
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+            if (!active) {
+                active = communication_if_is_auto_reconnecting(NETIF_NAME_USB_RNDIS);
+            }
+#endif
+            return active;
+        }
+#if NETIF_ETH_WAN_IS_ENABLE
+        case COMM_TYPE_POE:
+            return communication_if_is_auto_reconnecting(NETIF_NAME_ETH_WAN);
+#endif
+        default:
+            return AICAM_FALSE;
+    }
+}
+
+aicam_bool_t communication_any_auto_reconnecting(void)
+{
+    if (!g_communication_service.initialized) {
+        return AICAM_FALSE;
+    }
+    if (communication_type_is_auto_reconnecting(COMM_TYPE_WIFI)) {
+        return AICAM_TRUE;
+    }
+#if NETIF_WIFI_HALOW_IS_ENABLE
+    if (communication_type_is_auto_reconnecting(COMM_TYPE_HALOW)) {
+        return AICAM_TRUE;
+    }
+#endif
+    if (communication_type_is_auto_reconnecting(COMM_TYPE_CELLULAR)) {
+        return AICAM_TRUE;
+    }
+#if NETIF_ETH_WAN_IS_ENABLE
+    if (communication_type_is_auto_reconnecting(COMM_TYPE_POE)) {
+        return AICAM_TRUE;
+    }
+#endif
+    return AICAM_FALSE;
+}
+
+aicam_result_t communication_cancel_auto_reconnect(communication_type_t type)
+{
+    if (!g_communication_service.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    switch (type) {
+        case COMM_TYPE_WIFI:
+            comm_note_user_netif_op(NETIF_NAME_WIFI_STA);
+            break;
+#if NETIF_WIFI_HALOW_IS_ENABLE
+        case COMM_TYPE_HALOW:
+            comm_note_user_netif_op(NETIF_NAME_WIFI_HALOW);
+            break;
+#endif
+        case COMM_TYPE_CELLULAR:
+#if NETIF_4G_CAT1_IS_ENABLE
+            comm_note_user_netif_op(NETIF_NAME_4G_CAT1);
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+            comm_note_user_netif_op(NETIF_NAME_USB_RNDIS);
+#endif
+            break;
+#if NETIF_ETH_WAN_IS_ENABLE
+        case COMM_TYPE_POE:
+            comm_note_user_netif_op(NETIF_NAME_ETH_WAN);
+            break;
+#endif
+        default:
+            return AICAM_ERROR_INVALID_PARAM;
+    }
+    LOG_SVC_INFO("Auto reconnect cancelled for type %d", (int)type);
+    return AICAM_OK;
+}
+
+/* Drop auto-retry on every type except `keep`, and bring down netifs we are
+ * leaving. Used after the busy-guard so a switch cannot race a still-armed
+ * (or just-cancelled) reconnect worker. */
+static void communication_prepare_switch_from_others(communication_type_t keep)
+{
+    if (keep != COMM_TYPE_WIFI) {
+        (void)communication_cancel_auto_reconnect(COMM_TYPE_WIFI);
+        (void)communication_stop_interface(NETIF_NAME_WIFI_STA);
+    }
+#if NETIF_WIFI_HALOW_IS_ENABLE
+    if (keep != COMM_TYPE_HALOW) {
+        (void)communication_cancel_auto_reconnect(COMM_TYPE_HALOW);
+    }
+#endif
+    if (keep != COMM_TYPE_CELLULAR) {
+        (void)communication_cancel_auto_reconnect(COMM_TYPE_CELLULAR);
+    }
+#if NETIF_ETH_WAN_IS_ENABLE
+    if (keep != COMM_TYPE_POE) {
+        (void)communication_cancel_auto_reconnect(COMM_TYPE_POE);
+    }
+#endif
+}
+
     
 aicam_result_t communication_get_interface_config(const char *if_name, 
                                                  netif_config_t *config)
@@ -1929,6 +2342,15 @@ aicam_result_t communication_configure_interface(const char *if_name,
     
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    /* User/API STA configure: pause auto-retry so we do not stop_interface
+     * over the join the user just started. Service-driven joins
+     * (try_connect_known_networks / reconnect task) must not set this. */
+    if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 &&
+        s_wifi_connect_internal == 0 &&
+        osThreadGetId() != g_communication_service.reconnect_task_id) {
+        wifi_note_user_sta_op();
     }
 
     // Use netif_manager standard configuration flow
@@ -2017,6 +2439,25 @@ aicam_result_t communication_start_interface(const char *if_name)
     
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    if (osThreadGetId() != g_communication_service.reconnect_task_id &&
+        !(strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 && s_wifi_connect_internal != 0) &&
+        (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0
+#if NETIF_WIFI_HALOW_IS_ENABLE
+         || strcmp(if_name, NETIF_NAME_WIFI_HALOW) == 0
+#endif
+#if NETIF_ETH_WAN_IS_ENABLE
+         || strcmp(if_name, NETIF_NAME_ETH_WAN) == 0
+#endif
+#if NETIF_4G_CAT1_IS_ENABLE
+         || strcmp(if_name, NETIF_NAME_4G_CAT1) == 0
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+         || strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0
+#endif
+         )) {
+        comm_note_user_netif_op(if_name);
     }
     
     // start interface
@@ -2203,6 +2644,10 @@ aicam_result_t communication_get_classified_scan_results(classified_scan_results
     
     // Clear results
     memset(results, 0, sizeof(classified_scan_results_t));
+
+    /* Reconnect/cancel may leave is_known=false on an otherwise matching
+     * SSID+BSSID entry — rematch against the known DB before classifying. */
+    scan_results_mark_known_from_db();
     
     // Classify scan results
     for (uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
@@ -3913,6 +4358,16 @@ aicam_result_t communication_switch_type_sync(communication_type_t type,
                  "Communication type %s is not available", communication_type_to_string(type));
         return AICAM_ERROR_UNAVAILABLE;
     }
+
+    /* Do not race an in-flight auto-reconnect / boot retry. User must cancel
+     * (or wait for recovery) first — UI disables the type selector while armed. */
+    if (communication_any_auto_reconnecting()) {
+        snprintf(result->error_message, sizeof(result->error_message),
+                 "Auto-reconnect in progress; cancel it before switching type");
+        LOG_SVC_WARN("Switch to %s blocked: auto-reconnect active",
+                     communication_type_to_string(type));
+        return AICAM_ERROR_BUSY;
+    }
     
     // Always update selected_type first (for UI display)
     g_communication_service.selected_type = type;
@@ -3927,8 +4382,14 @@ aicam_result_t communication_switch_type_sync(communication_type_t type,
         return AICAM_OK;
     }
 
+    /* Cancel leftover retry flags on every other type and always down WiFi
+     * STA when leaving it — active_type is often NONE while STA was only
+     * link-lost, so the disconnect below would otherwise skip it. */
+    communication_prepare_switch_from_others(type);
+
     //disconnect the current type
-    if (g_communication_service.active_type != COMM_TYPE_NONE) {
+    if (g_communication_service.active_type != COMM_TYPE_NONE &&
+        g_communication_service.active_type != type) {
         aicam_result_t disconnect_result = communication_disconnect_network(get_interface_name_for_type(g_communication_service.active_type));
         if (disconnect_result != AICAM_OK) {
             LOG_SVC_WARN("Failed to disconnect current type: %d", disconnect_result);
@@ -5972,6 +6433,12 @@ static int comm_switch_cmd(int argc, char* argv[])
     
     if (!communication_is_type_available(target)) {
         printf("Communication type %s is not available\r\n", communication_type_to_string(target));
+        return -1;
+    }
+
+    if (communication_any_auto_reconnecting()) {
+        printf("Auto-reconnect in progress; cancel it first "
+               "(or wait for recovery) before switching type\r\n");
         return -1;
     }
     

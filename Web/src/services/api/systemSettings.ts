@@ -74,7 +74,8 @@ interface ValidatePoeConfigReq {
 
 const systemSettings = {
     restartDevice: ({ delaySeconds }: { delaySeconds: number }) => request.post('/api/v1/system/restart', { delay_seconds: delaySeconds }),
-    getNetworkStatusReq: () => request.get('/api/v1/system/network/status'),
+    getNetworkStatusReq: (config?: { skipErrorToast?: boolean; signal?: AbortSignal }) => request.get('/api/v1/system/network/status', config),
+    cancelAutoReconnectReq: (data: { type: 'wifi' | 'halow' | 'cellular' | 'poe' }) => request.post('/api/v1/system/network/reconnect/cancel', data),
     // common
     getNetworkTypesReq: () => request.get('/api/v1/system/network/comm/types'),
     switchNetworkTypeReq: (data: SwitchNetworkTypeReq) => request.post('/api/v1/system/network/comm/switch', data),

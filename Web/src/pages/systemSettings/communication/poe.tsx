@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/d
 import systemSettings from '@/services/api/systemSettings';
 import { toast } from 'sonner';
 import SvgIcon from "@/components/svg-icon";
+import NetworkAutoReconnectBanner from '@/components/network-auto-reconnect-banner';
 import {
     isValidPoeIp,
     isValidHostname,
@@ -73,6 +74,8 @@ export default function PoeNetworkPage() {
     const [isLoading, setIsLoading] = useState(false);
     const autoCheck = useRef(false);
     const [connectPoeLoading, setConnectPoeLoading] = useState(false);
+    const [autoReconnecting, setAutoReconnecting] = useState(false);
+    const [cancellingReconnect, setCancellingReconnect] = useState(false);
 
     // validate ip
     const [errors, setErrors] = useState<Errors>({
@@ -101,16 +104,17 @@ export default function PoeNetworkPage() {
             message: '',
         }
     });
-    const { getPoeStatusReq, getPoeInfoReq, getPoeConfigReq, setPoeConfigReq, validatePoeConfigReq, connectPoeReq, disconnectPoeReq } = systemSettings;
-    const getPoeStatus = async () => {
+    const { getPoeStatusReq, getPoeInfoReq, getPoeConfigReq, setPoeConfigReq, validatePoeConfigReq, connectPoeReq, disconnectPoeReq, cancelAutoReconnectReq } = systemSettings;
+    const getPoeStatus = async (showLoading = true) => {
         try {
-            setIsLoading(true);
+            if (showLoading) setIsLoading(true);
             const res = await getPoeStatusReq();
             setPoeStatus(res.data);
+            setAutoReconnecting(!!res.data.auto_reconnecting);
         } catch (error) {
             console.error('getPoeStatus', error);
         } finally {
-            setIsLoading(false);
+            if (showLoading) setIsLoading(false);
         }
     }
     const getPoeConfig = async () => {
@@ -129,6 +133,33 @@ export default function PoeNetworkPage() {
         getPoeStatus();
         getPoeConfig();
     }, []);
+
+    useEffect(() => {
+        if (!autoReconnecting) return undefined;
+        const id = window.setInterval(() => {
+            getPoeStatusReq()
+                .then((res) => {
+                    setPoeStatus(res.data);
+                    setAutoReconnecting(!!res.data.auto_reconnecting);
+                })
+                .catch(() => { /* keep banner */ });
+        }, 5000);
+        return () => window.clearInterval(id);
+    }, [autoReconnecting]);
+
+    const handleCancelAutoReconnect = async () => {
+        try {
+            setCancellingReconnect(true);
+            await cancelAutoReconnectReq({ type: 'poe' });
+            setAutoReconnecting(false);
+            await getPoeStatus(false);
+        } catch (error) {
+            console.error('cancelAutoReconnect', error);
+        } finally {
+            setCancellingReconnect(false);
+        }
+    };
+
     const validatePoeConfig = async () => {
         try {
             await validatePoeConfigReq(poeConfig);
@@ -213,6 +244,10 @@ export default function PoeNetworkPage() {
     }
     const handleConnectPoe = async () => {
         try {
+            if (autoReconnecting) {
+                toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+                return;
+            }
             setConnectPoeLoading(true);
             const isValid = validatePoeConfigParams();
             if (!isValid) {
@@ -263,6 +298,11 @@ export default function PoeNetworkPage() {
             {isLoading && <CommunicationSkeleton />}
             {!isLoading && (
                 <div>
+                    <NetworkAutoReconnectBanner
+                      active={autoReconnecting}
+                      cancelling={cancellingReconnect}
+                      onCancel={handleCancelAutoReconnect}
+                    />
                     {poeStatus?.status === 'Connected' && (
                         <div className="mb-4">
                             <p className="text-sm font-bold mb-2">{i18n._('sys.system_management.poe_mode')}</p>

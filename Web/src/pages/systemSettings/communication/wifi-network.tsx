@@ -15,6 +15,7 @@ import systemSettings from '@/services/api/systemSettings';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Input } from '@/components/ui/input';
 import WifiReloadMask from '@/components/wifi-reload-mask';
+import NetworkAutoReconnectBanner from '@/components/network-auto-reconnect-banner';
 import { sleep } from '@/utils';
 import { useCommunicationData } from '@/store/communicationData';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/select';
@@ -60,13 +61,15 @@ export default function WifiNetworkPage() {
     const { i18n } = useLingui();
     const isMobile = useIsMobile();
     const { locale } = useLanguage();
-    const { getNetworkSTAReq, scanWifi, setWifi, disconnectWifi, deleteWifi, getWifiRegionReq, setWifiRegionReq, getWifiInfoReq } = systemSettings;
+    const { getNetworkSTAReq, scanWifi, setWifi, disconnectWifi, deleteWifi, getWifiRegionReq, setWifiRegionReq, getWifiInfoReq, cancelAutoReconnectReq } = systemSettings;
     const { getCommunicationData } = useCommunicationData();
     // const wifiDataList = wifiData.data.scan_results.known_networks;
     const [isLoading, setIsLoading] = useState(true);
     const [currentWifiData, setCurrentWifiData] = useState<WifiData | null>(null);
     const [knownWifiDataList, setKnownWifiDataList] = useState<WifiData[]>([]);
     const [otherWifiDataList, setOtherWifiDataList] = useState<WifiData[]>([]);
+    const [autoReconnecting, setAutoReconnecting] = useState(false);
+    const [cancellingReconnect, setCancellingReconnect] = useState(false);
     const [isConnectWifiDialogOpen, setIsConnectWifiDialogOpen] = useState(false);
     const [isPasswordVisible, setIsPasswordVisible] = useState(false);
     const [wifiPassword, setWifiPassword] = useState('');
@@ -101,13 +104,18 @@ export default function WifiNetworkPage() {
         handleGetWifiInfo();
     }
 
+    const applyStaPayload = (data: any) => {
+        setCurrentWifiData(data);
+        setKnownWifiDataList(data.scan_results?.known_networks ?? []);
+        setOtherWifiDataList(data.scan_results?.unknown_networks ?? []);
+        setAutoReconnecting(!!data.auto_reconnecting);
+    };
+
     const getNetworkSTA = async () => {
         try {
             setIsLoading(true);
             const res = await getNetworkSTAReq();
-            setCurrentWifiData(res.data);
-            setKnownWifiDataList(res.data.scan_results.known_networks);
-            setOtherWifiDataList(res.data.scan_results.unknown_networks);
+            applyStaPayload(res.data);
         } catch (error) {
             console.error(error);
         } finally {
@@ -117,6 +125,29 @@ export default function WifiNetworkPage() {
     useEffect(() => {
         getNetworkSTA();
     }, []);
+
+    useEffect(() => {
+        if (!autoReconnecting) return undefined;
+        const id = window.setInterval(() => {
+            getNetworkSTAReq({ skipErrorToast: true })
+                .then((res) => applyStaPayload(res.data))
+                .catch(() => { /* keep banner until next success */ });
+        }, 5000);
+        return () => window.clearInterval(id);
+    }, [autoReconnecting]);
+
+    const handleCancelAutoReconnect = async () => {
+        try {
+            setCancellingReconnect(true);
+            await cancelAutoReconnectReq({ type: 'wifi' });
+            setAutoReconnecting(false);
+            await getNetworkSTA();
+        } catch (error) {
+            console.error('cancelAutoReconnect', error);
+        } finally {
+            setCancellingReconnect(false);
+        }
+    };
 
     const loadWifiRegion = async () => {
         try {
@@ -226,6 +257,10 @@ export default function WifiNetworkPage() {
     }
 
     const openConnectWifiDialog = async (data: WifiData, type: 'known' | 'unknown') => {
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         setWifiInfo(data);
         if (data.security !== 'open' && type === 'unknown') {
             setIsConnectWifiDialogOpen(true);
@@ -236,6 +271,10 @@ export default function WifiNetworkPage() {
     }
 
     const handleConnectWifi = async (wifiData: WifiData, type: 'known' | 'unknown') => {
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         if (!wifiData) return;
         if (!isValidateWifiPassword(wifiPassword, 8, 64) && wifiData.security !== 'open' && type === 'unknown') {
             setIsErrorWifiPassword(true);
@@ -418,6 +457,12 @@ export default function WifiNetworkPage() {
             </div>
             {isLoading && <CommunicationSkeleton />}
             {!isLoading && (
+                <>
+                <NetworkAutoReconnectBanner
+                  active={autoReconnecting}
+                  cancelling={cancellingReconnect}
+                  onCancel={handleCancelAutoReconnect}
+                />
                 <div className="relative">
                     <Button
                       variant="ghost"
@@ -527,6 +572,7 @@ export default function WifiNetworkPage() {
                         </div>
                     )}
                 </div>
+                </>
             )}
             {connectWifiDialog()}
             {/* {refreshWifiDialog()} */}

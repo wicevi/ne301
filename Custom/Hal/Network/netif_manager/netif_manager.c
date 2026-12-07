@@ -1922,6 +1922,11 @@ int nm_wireless_update_scan_result(uint32_t timeout)
 
 int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout)
 {
+    return nm_wireless_update_scan_result_mode(if_name, timeout, 1);
+}
+
+int nm_wireless_update_scan_result_mode(const char *if_name, uint32_t timeout, int full_channel)
+{
     int ret = 0;
 
     if (if_name == NULL) {
@@ -1934,7 +1939,7 @@ int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout)
     } else
 #endif
     if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 || strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
-        ret = sl_net_update_strorage_scan_result(timeout);
+        ret = sl_net_update_strorage_scan_result_mode(timeout, full_channel);
     } else {
         return AICAM_ERROR_INVALID_PARAM;
     }
@@ -1944,6 +1949,11 @@ int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout)
         return ret;
     }
     return AICAM_OK;
+}
+
+int nm_wifi_ap_align_to_channel(uint8_t channel)
+{
+    return sl_net_ap_align_to_channel(channel);
 }
 
 void nm_print_wireless_scan_result(const char *if_name, wireless_scan_result_t *scan_result)

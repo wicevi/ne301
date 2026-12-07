@@ -254,6 +254,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_WIFI);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_WIFI);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_WIFI));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_WIFI));
         // Backward compatible
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_WIFI);
         cJSON_AddItemToArray(available_comm_types, type_obj);
@@ -267,6 +269,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_HALOW);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_HALOW);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_HALOW));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_HALOW));
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_HALOW);
         cJSON_AddItemToArray(available_comm_types, type_obj);
         available_count++;
@@ -279,6 +283,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_CELLULAR);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_CELLULAR);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_CELLULAR));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_CELLULAR));
         // Backward compatible
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_CELLULAR);
         cJSON_AddItemToArray(available_comm_types, type_obj);
@@ -291,6 +297,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_POE);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_POE);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_POE));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_POE));
         // Backward compatible
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_POE);
         cJSON_AddItemToArray(available_comm_types, type_obj);
@@ -307,6 +315,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
     cJSON_AddBoolToObject(response_json, "is_auto_selection", preferred_type == COMM_TYPE_NONE);
     cJSON_AddStringToObject(response_json, "selection_mode",
                             preferred_type == COMM_TYPE_NONE ? "auto" : "manual");
+    cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                          communication_any_auto_reconnecting());
     
     // 7. Current connection brief info (for status bar, based on active_type)
     cJSON* current_comm_info = cJSON_CreateObject();
@@ -371,6 +381,65 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
 }
 
 /**
+ * @brief POST /api/v1/system/network/reconnect/cancel
+ * Body: { "type": "wifi"|"halow"|"cellular"|"poe" }
+ * Stops background auto-reconnect for that type until the next real link-down
+ * or a user-initiated connect.
+ */
+aicam_result_t network_reconnect_cancel_handler(http_handler_context_t *ctx)
+{
+    cJSON *request_json = NULL;
+    cJSON *type_item;
+    communication_type_t type = COMM_TYPE_NONE;
+    aicam_result_t result;
+    cJSON *response_json;
+    char *json_string;
+
+    if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    if (!web_api_verify_method(ctx, "POST")) {
+        return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST method is allowed");
+    }
+    if (!communication_is_running()) {
+        return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, "Communication service is not running");
+    }
+
+    request_json = cJSON_Parse(ctx->request.body);
+    if (!request_json) {
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Invalid JSON body");
+    }
+    type_item = cJSON_GetObjectItem(request_json, "type");
+    if (!cJSON_IsString(type_item) || type_item->valuestring == NULL) {
+        cJSON_Delete(request_json);
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Missing type");
+    }
+    type = network_comm_type_from_string(type_item->valuestring);
+    cJSON_Delete(request_json);
+    if (type == COMM_TYPE_NONE || type >= COMM_TYPE_MAX) {
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Unknown communication type");
+    }
+
+    result = communication_cancel_auto_reconnect(type);
+    if (result != AICAM_OK) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to cancel auto reconnect");
+    }
+
+    response_json = cJSON_CreateObject();
+    if (!response_json) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to create response");
+    }
+    cJSON_AddBoolToObject(response_json, "success", 1);
+    cJSON_AddStringToObject(response_json, "type", network_comm_type_api_string(type));
+    cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                          communication_type_is_auto_reconnecting(type));
+    json_string = cJSON_Print(response_json);
+    cJSON_Delete(response_json);
+    if (!json_string) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to serialize response");
+    }
+    return api_response_success(ctx, json_string, "Auto reconnect cancelled");
+}
+
+/**
  * @brief GET /api/v1/system/network/wifi/sta - WiFi STA (Client) Status
  * 
  * Returns WiFi client connection status and available networks.
@@ -417,6 +486,10 @@ aicam_result_t network_wifi_sta_handler(http_handler_context_t *ctx) {
         cJSON_AddStringToObject(response_json, "ip_address", sta_status.ip_addr);
         cJSON_AddStringToObject(response_json, "mac_address", sta_status.mac_addr);
         cJSON_AddStringToObject(response_json, "state", get_interface_state_string(sta_status.state));
+        /* Background join in progress — UI can show reconnecting / disable
+         * a second connect. Cleared when STA is up or the user takes over. */
+        cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_WIFI));
     } else {
         cJSON_AddBoolToObject(response_json, "connected", AICAM_FALSE);
         cJSON_AddStringToObject(response_json, "ssid", "");
@@ -1585,6 +1658,8 @@ aicam_result_t network_halow_sta_handler(http_handler_context_t *ctx)
 
     connected = (hw_info.state == NETIF_STATE_UP) ? AICAM_TRUE : AICAM_FALSE;
     cJSON_AddBoolToObject(response_json, "connected", connected);
+    cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                          communication_type_is_auto_reconnecting(COMM_TYPE_HALOW));
 
     ssid_out = hw_info.wireless_cfg.ssid;
     if ((ssid_out == NULL || ssid_out[0] == '\0') && sys_net_ok && sys_net.halow_ssid[0] != '\0') {
@@ -2950,6 +3025,11 @@ aicam_result_t network_comm_switch_handler(http_handler_context_t *ctx) {
     if (!communication_is_type_available(target_type)) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Communication type is not available");
     }
+
+    if (communication_any_auto_reconnecting()) {
+        return api_response_error(ctx, API_BUSINESS_ERROR_DEVICE_BUSY,
+                                  "Auto-reconnect in progress; cancel it before switching type");
+    }
     
     // Perform synchronous switch (HaLow: scan for saved SSID before attempting UP)
     communication_switch_result_t switch_result = {0};
@@ -3152,6 +3232,8 @@ aicam_result_t network_cellular_status_handler(http_handler_context_t *ctx) {
                 cJSON_AddItemToObject(response_json, "settings", settings_json);
             }
         }
+        cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_CELLULAR));
     }
     
     char* json_string = cJSON_Print(response_json);
@@ -3650,6 +3732,8 @@ aicam_result_t network_poe_status_handler(http_handler_context_t *ctx) {
             cJSON_AddStringToObject(response_json, "ip_address", info.ip_addr);
             cJSON_AddBoolToObject(response_json, "connected", info.status == COMM_STATUS_CONNECTED);
         }
+        cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_POE));
     }
     
     char* json_string = cJSON_Print(response_json);
@@ -4332,6 +4416,13 @@ static const api_route_t network_module_routes[] = {
         .path = API_PATH_PREFIX"/system/network/status",
         .method = "GET",
         .handler = network_status_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    {
+        .path = API_PATH_PREFIX"/system/network/reconnect/cancel",
+        .method = "POST",
+        .handler = network_reconnect_cancel_handler,
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     },

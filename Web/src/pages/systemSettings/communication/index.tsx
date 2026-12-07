@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { useLingui } from '@lingui/react';
+import { toast } from 'sonner';
 import SvgIcon from '@/components/svg-icon';
 import WifiNetworkPage from './wifi-network';
 import HalowNetworkPage from './halow-network';
@@ -13,19 +14,23 @@ import systemSettings from '@/services/api/systemSettings';
 import CommunicationSkeleton from './skeleton';
 import { useCommunicationData } from '@/store/communicationData';
 import { Button } from '@/components/ui/button';
-// import { retryFetch } from '@/utils';
-// import WifiReloadMask from '@/components/wifi-reload-mask';
+
+function statusIsAutoReconnecting(status: any): boolean {
+    if (!status) return false;
+    if (status.auto_reconnecting) return true;
+    return (status.available_comm_types ?? []).some((item: any) => !!item?.auto_reconnecting);
+}
 
 export default function Communication({ setCurrentPage }: { setCurrentPage: (page: string | null) => void }) {
     const { i18n } = useLingui();
     const isMobile = useIsMobile();
     const [isLoading, setIsLoading] = useState(false);
-    const { switchNetworkTypeReq } = systemSettings;
+    const { switchNetworkTypeReq, getNetworkStatusReq } = systemSettings;
     const { getCommunicationData, communicationData } = useCommunicationData();
     const [netWorkStatus, setNetWorkStatus] = useState<any>(null);
     const [communicationMode, setCommunicationMode] = useState(communicationData?.selected_type ?? 'wifi');
     const communicationModeDialogValue = useRef<string>('');
-    // const [showWifiReloadMask, setShowWifiReloadMask] = useState(false);
+
     const getNetworkStatus = async () => {
         try {
             setIsLoading(true);
@@ -45,15 +50,46 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
         }
     };
 
+    const refreshNetworkStatusQuiet = async () => {
+        try {
+            const res = await getNetworkStatusReq({ skipErrorToast: true });
+            const { data } = res;
+            setNetWorkStatus(() => ({
+                ...data,
+                available_comm_types: Array.isArray(data.available_comm_types) ? data.available_comm_types : []
+            }));
+            if (data?.selected_type) {
+                setCommunicationMode(data.selected_type);
+            }
+        } catch {
+            /* keep last known status */
+        }
+    };
+
     useEffect(() => {
-        getNetworkStatus()
+        getNetworkStatus();
+        /* Keep Select enable/disable in sync with child-page cancel / recover. */
+        const id = window.setInterval(() => {
+            refreshNetworkStatusQuiet().catch(() => undefined);
+        }, 5000);
+        return () => window.clearInterval(id);
     }, []);
+
+    const autoReconnecting = useMemo(
+        () => statusIsAutoReconnecting(netWorkStatus),
+        [netWorkStatus]
+    );
+
     const goBack = () => {
         setCurrentPage(null);
     }
 
     const handleChangeCommunicationMode = async () => {
         setIsCommunicationModeDialogOpen(false);
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         setCommunicationMode(communicationModeDialogValue.current);
         try {
             setIsLoading(true);
@@ -63,6 +99,8 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
         } catch (error) {
             // eslint-disable-next-line no-console
             console.error(error);
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            await refreshNetworkStatusQuiet();
         } finally {
             setIsLoading(false);
         }
@@ -99,6 +137,10 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
     )
 
     const openCommunicationModeDialog = (value: string) => {
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         setIsCommunicationModeDialogOpen(true);
         communicationModeDialogValue.current = value;
     }
@@ -107,7 +149,6 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
 
     return (
         <div>
-            {/* {showWifiReloadMask && <WifiReloadMask loadingText={i18n._('sys.system_management.network_disconnected')} isLoading={false} />} */}
             {isMobile && renderBackSlot()}
             <div className="flex gap-2 justify-between items-center my-4">
                 <Label className="text-sm font-bold text-text-primary">{i18n._('sys.system_management.change_communication')}</Label>
@@ -119,7 +160,7 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
                                 : i18n._('sys.system_management.comm_selection_manual')}
                         </span>
                     )}
-                    <Select value={communicationMode} onValueChange={(value) => openCommunicationModeDialog(value)}>
+                    <Select value={communicationMode} onValueChange={(value) => openCommunicationModeDialog(value)} disabled={isLoading || autoReconnecting}>
                         <SelectTrigger>
                             <SelectValue placeholder={i18n._('sys.system_management.communication_mode')} />
                         </SelectTrigger>
