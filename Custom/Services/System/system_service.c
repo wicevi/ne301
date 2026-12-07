@@ -3842,11 +3842,26 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
      * off = this capture runs WITHOUT AI inference, regardless of the
      * per-request enable_ai flag (web / button / MQTT remote all funnel
      * through here). The live preview pipeline and its always-on inference
-     * are NOT touched by this switch. */
+     * are NOT touched by this switch.
+     *
+     * Wake/quick-snapshot already loaded NVS_KEY_IMAGE_AI_CAPTURE into
+     * qs_snapshot_config_t — reuse that instead of device_service_camera_get_config()
+     * (which tries CAM_CMD_GET_SENSOR_PARAM and WARN-spams when the sensor
+     * is not ready yet). Non-QS captures read the same flag from json_config. */
     {
-        camera_config_t cam_cfg;
-        if (device_service_camera_get_config(&cam_cfg) == AICAM_OK &&
-            cam_cfg.image_config.ai_capture_enable == AICAM_FALSE) {
+        aicam_bool_t ai_cap = AICAM_TRUE;
+        if (quick_snapshot_is_init()) {
+            qs_snapshot_config_t qs_cfg;
+            if (quick_snapshot_wait_config(&qs_cfg) == AICAM_OK) {
+                ai_cap = qs_cfg.ai_enabled ? AICAM_TRUE : AICAM_FALSE;
+            }
+        } else {
+            image_config_t img_cfg;
+            if (json_config_get_device_service_image_config(&img_cfg) == AICAM_OK) {
+                ai_cap = img_cfg.ai_capture_enable;
+            }
+        }
+        if (ai_cap == AICAM_FALSE) {
             enable_ai = AICAM_FALSE;
         }
     }

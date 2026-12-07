@@ -67,8 +67,7 @@
 #include "board_hw.h"
 #include "camera.h"
 #include "jpegc.h"
-#include "draw.h"
-#include "ai_draw.h"
+#include "ai_draw_service.h"
 #include "misc.h"
 #include "device_service.h"
 #include "npu_cache.h"
@@ -117,62 +116,6 @@ static size_t s_ai_fb_size = 0;
 static device_t *s_cam_dev = NULL;
 static device_t *s_jpeg_dev = NULL;
 static device_t *s_light_dev = NULL;
-static device_t *s_draw_dev = NULL;
-
-/* Keep OD/MPE draw contexts across frames to avoid per-frame init/deinit.
- * This is intentionally "service-init free" for quick bootstrap paths:
- * - no font setup (text labels may be disabled by underlying draw impl)
- * - only uses software draw onto RGB565 FB
- * The visual parameters are aligned with ai_draw_service defaults. */
-static aicam_bool_t s_ai_draw_inited = AICAM_FALSE;
-static uint32_t s_ai_draw_w = 0, s_ai_draw_h = 0;
-static od_draw_conf_t s_od_conf = {0};
-static mpe_draw_conf_t s_mpe_conf = {0};
-
-static void qs_ai_draw_deinit(void)
-{
-    if (!s_ai_draw_inited) return;
-    (void)mpe_draw_deinit(&s_mpe_conf);
-    (void)od_draw_deinit(&s_od_conf);
-    memset(&s_od_conf, 0, sizeof(s_od_conf));
-    memset(&s_mpe_conf, 0, sizeof(s_mpe_conf));
-    s_ai_draw_inited = AICAM_FALSE;
-    s_ai_draw_w = 0;
-    s_ai_draw_h = 0;
-}
-
-static void qs_ai_draw_init_if_needed(uint32_t w, uint32_t h)
-{
-    if (w == 0U || h == 0U) return;
-    if (s_ai_draw_inited && s_ai_draw_w == w && s_ai_draw_h == h) return;
-
-    /* Re-init when resolution changes. */
-    qs_ai_draw_deinit();
-
-    /* Align with ai_draw_get_default_config():
-     * - OD: red, line_width=2
-     * - MPE: blue, line_width=2, box_line_width=2, dot_width=4
-     */
-    s_od_conf.p_dst = NULL;
-    s_od_conf.image_width = w;
-    s_od_conf.image_height = h;
-    s_od_conf.line_width = 2;
-    s_od_conf.color = COLOR_RED;
-    (void)od_draw_init(&s_od_conf);
-
-    s_mpe_conf.p_dst = NULL;
-    s_mpe_conf.image_width = w;
-    s_mpe_conf.image_height = h;
-    s_mpe_conf.line_width = 2;
-    s_mpe_conf.box_line_width = 2;
-    s_mpe_conf.dot_width = 4;
-    s_mpe_conf.color = COLOR_BLUE;
-    (void)mpe_draw_init(&s_mpe_conf);
-
-    s_ai_draw_inited = AICAM_TRUE;
-    s_ai_draw_w = w;
-    s_ai_draw_h = h;
-}
 
 static void qs_snapshot_thread(void *argument);
 static void qs_ai_thread(void *argument);
@@ -943,59 +886,53 @@ static void qs_ai_thread(void *argument)
      * (flash or SD). Overriding silently dropped the AI image on flash-only units
      * and wasted an encode + leaked the jpegc buffer when the toggle was off. */
     if (s_cfg.capture_storage_ai) {
-        if (!s_draw_dev) {
-            s_draw_dev = device_find_pattern(DRAW_DEVICE_NAME, DEV_TYPE_VIDEO);
+        flags = osEventFlagsWait(s_evt, QS_FLAG_JPEG_READY | QS_FLAG_ERROR_ABORT, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
+        if (flags & QS_FLAG_ERROR_ABORT) {
+            (void)osEventFlagsSet(s_evt, QS_FLAG_AI_ERROR_ABORT);
+            osThreadExit();
+            return;
         }
-        if (s_draw_dev) {
-            flags = osEventFlagsWait(s_evt, QS_FLAG_JPEG_READY | QS_FLAG_ERROR_ABORT, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
-            if (flags & QS_FLAG_ERROR_ABORT) {
-                (void)osEventFlagsSet(s_evt, QS_FLAG_AI_ERROR_ABORT);
-                osThreadExit();
-                return;
-            }
-            qt_prof_step(&prof, "[QS] ai:draw ");
+        qt_prof_step(&prof, "[QS] ai:draw ");
 
-            /* Draw AI results on the captured main frame (RGB565), then encode another JPEG. */
-            if (s_main_fb && s_main_fb_size > 0) {
-                uint32_t w = 0, h = 0;
-                qs_get_pipe1_wh(&s_cfg, &w, &h);
+        /* Overlay via shared ai_draw_service (OD/MPE/SPE/ISEG). Owned QS
+         * results intentionally drop ISEG pixel masks for upload size; draw
+         * then uses the rectangular fallback. Init/draw failure still allows
+         * encoding a copy without overlay. */
+        if (s_main_fb && s_main_fb_size > 0) {
+            uint32_t w = 0, h = 0;
+            qs_get_pipe1_wh(&s_cfg, &w, &h);
 
-                if (w > 0 && h > 0) {
-                    qs_ai_draw_init_if_needed(w, h);
-
-                    if (s_ai_draw_inited && s_ai_result.type == PP_TYPE_OD) {
-                        s_od_conf.p_dst = s_main_fb;
-                        s_od_conf.image_width = w;
-                        s_od_conf.image_height = h;
-                        for (int i = 0; i < s_ai_result.od.nb_detect; i++) {
-                            (void)od_draw_result(&s_od_conf, (od_detect_t *)&s_ai_result.od.detects[i]);
-                        }
-                    } else if (s_ai_draw_inited && s_ai_result.type == PP_TYPE_MPE) {
-                        s_mpe_conf.p_dst = s_main_fb;
-                        s_mpe_conf.image_width = w;
-                        s_mpe_conf.image_height = h;
-                        for (int i = 0; i < s_ai_result.mpe.nb_detect; i++) {
-                            (void)mpe_draw_result(&s_mpe_conf, (mpe_detect_t *)&s_ai_result.mpe.detects[i]);
-                        }
-                    } else {
-                        /* Unknown postprocess type: still allow saving a copy (no overlay). */
+            if (w > 0 && h > 0) {
+                if (!ai_draw_is_initialized()) {
+                    ai_draw_config_t draw_cfg;
+                    ai_draw_get_default_config(&draw_cfg);
+                    draw_cfg.image_width = w;
+                    draw_cfg.image_height = h;
+                    if (ai_draw_service_init(&draw_cfg) != AICAM_OK) {
+                        QT_TRACE("[QS] ", "ai_draw init fail - encode without overlay");
                     }
+                }
 
-                    /* Encode AI-overlay JPEG (same lifecycle rules as s_jpeg_data). */
-                    jpegc_params_t enc_params = {0};
-                    if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
-                        if (device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
-                            if (s_jpeg_dev && device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
-                                unsigned char *out = NULL;
-                                int out_len = device_ioctl(s_jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)&out, 0);
-                                if (out && out_len > 0) {
-                                    (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_UNSHARE_ENC_BUFFER, out, 0);
-                                    s_ai_jpeg_data = (uint8_t *)out;
-                                    s_ai_jpeg_size = (size_t)out_len;
-                                    (void)osEventFlagsSet(s_evt, QS_FLAG_AI_JPEG_READY);
-                                    QT_TRACE("[QS] ", "ai jpeg %luB", (unsigned long)s_ai_jpeg_size);
-                                    qt_prof_step(&prof, "[QS] ai:jpeg2 ");
-                                }
+                if (ai_draw_is_initialized() && s_ai_result.is_valid) {
+                    if (ai_draw_results(s_main_fb, w, h, &s_ai_result) != AICAM_OK) {
+                        QT_TRACE("[QS] ", "ai_draw fail - encode without/partial overlay");
+                    }
+                }
+
+                /* Encode AI-overlay JPEG (same lifecycle rules as s_jpeg_data). */
+                jpegc_params_t enc_params = {0};
+                if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
+                    if (device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
+                        if (s_jpeg_dev && device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
+                            unsigned char *out = NULL;
+                            int out_len = device_ioctl(s_jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)&out, 0);
+                            if (out && out_len > 0) {
+                                (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_UNSHARE_ENC_BUFFER, out, 0);
+                                s_ai_jpeg_data = (uint8_t *)out;
+                                s_ai_jpeg_size = (size_t)out_len;
+                                (void)osEventFlagsSet(s_evt, QS_FLAG_AI_JPEG_READY);
+                                QT_TRACE("[QS] ", "ai jpeg %luB", (unsigned long)s_ai_jpeg_size);
+                                qt_prof_step(&prof, "[QS] ai:jpeg2 ");
                             }
                         }
                     }
