@@ -538,6 +538,7 @@ static bool usbd_std_device_req_handler(uint8_t busid, struct usb_setup_packet *
             if (value == 0) {
                 g_usbd_core[busid].configuration = 0;
             } else if (!usbd_set_configuration(busid, value, 0)) {
+                USB_LOG_ERR("SET_CONFIGURATION %u failed (ep open/parse)\r\n", value);
                 ret = false;
             } else {
                 g_usbd_core[busid].configuration = value;
@@ -699,7 +700,10 @@ static bool usbd_std_endpoint_req_handler(uint8_t busid, struct usb_setup_packet
             break;
         case USB_REQUEST_CLEAR_FEATURE:
             if (setup->wValue == USB_FEATURE_ENDPOINT_HALT) {
-                USB_LOG_ERR("ep:%02x clear halt\r\n", ep);
+                /* Host pipe reset — normal recovery traffic, not a device
+                 * fault. Keep off ERR: this runs on the EP0 path and a
+                 * blocking printf here delays the status stage. */
+                USB_LOG_DBG("ep:%02x clear halt\r\n", ep);
 
                 usbd_ep_clear_stall(busid, ep);
                 break;
@@ -710,7 +714,7 @@ static bool usbd_std_endpoint_req_handler(uint8_t busid, struct usb_setup_packet
             break;
         case USB_REQUEST_SET_FEATURE:
             if (setup->wValue == USB_FEATURE_ENDPOINT_HALT) {
-                USB_LOG_ERR("ep:%02x set halt\r\n", ep);
+                USB_LOG_WRN("ep:%02x set halt\r\n", ep);
 
                 usbd_ep_set_stall(busid, ep);
             } else {
@@ -990,8 +994,14 @@ void usbd_event_reset_handler(uint8_t busid)
     usbd_set_address(busid, 0);
     g_usbd_core[busid].device_address = 0;
     g_usbd_core[busid].configuration = 0;
+    g_usbd_core[busid].is_suspend = false;
     g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+    g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+    g_usbd_core[busid].ep0_data_buf_residue = 0;
+    g_usbd_core[busid].ep0_data_buf_len = 0;
+    g_usbd_core[busid].zlp_flag = false;
     g_usbd_core[busid].speed = USB_SPEED_UNKNOWN;
+    memset(g_usbd_core[busid].intf_altsetting, 0, sizeof(g_usbd_core[busid].intf_altsetting));
 
     USB_ASSERT_MSG(g_usbd_core[busid].descriptors->device_descriptor_callback != NULL,
                    "device_descriptor_callback is NULL\r\n");
@@ -1353,11 +1363,13 @@ int usbd_initialize(uint8_t busid, uintptr_t reg_base, void (*event_handler)(uin
     if (g_usbd_core[busid].usbd_ep0_mq == NULL) {
         return -USB_ERR_NOMEM;
     }
-    g_usbd_core[busid].usbd_ep0_thread = usb_osal_thread_create("usbd_ep0", CONFIG_USBDEV_EP0_STACKSIZE, CONFIG_USBDEV_EP0_PRIO, usbdev_ep0_thread, (void *)(uint32_t)busid);
+    g_usbd_core[busid].usbd_ep0_thread = usb_osal_thread_create(
+        "usbd_ep0", CONFIG_USBDEV_EP0_STACKSIZE, CONFIG_USBDEV_EP0_PRIO,
+        usbdev_ep0_thread, (void *)(uintptr_t)busid);
     if (g_usbd_core[busid].usbd_ep0_thread == NULL) {
         usb_osal_mq_delete(g_usbd_core[busid].usbd_ep0_mq);
+        g_usbd_core[busid].usbd_ep0_mq = NULL;
         return -USB_ERR_NOMEM;
-        }
     }
 #endif
 

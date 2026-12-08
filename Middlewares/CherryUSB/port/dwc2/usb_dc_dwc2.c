@@ -36,6 +36,14 @@ USB_NOCACHE_RAM_SECTION struct dwc2_udc {
     struct dwc2_ep_state out_ep[16]; /*!< OUT endpoint parameters */
 } g_dwc2_udc[CONFIG_USBDEV_MAX_BUS];
 
+/* OUT eps that lost their armed read across CLEAR_FEATURE(ENDPOINT_HALT).
+ * Must NOT re-arm from the EP0 setup path (IRQ or ep0 thread) — starting a
+ * bulk DMA OUT right before the host's follow-up port reset leaves the AHB
+ * master busy while USBRST tears the endpoint down without waiting for
+ * EPDISD, after which EP0 setup DMA fails and Windows loops bus resets.
+ * Thread context drains this via usbd_dwc2_service_out_rearms(). */
+static volatile uint16_t g_dwc2_out_rearm_pending[CONFIG_USBDEV_MAX_BUS];
+
 static inline int dwc2_reset(uint8_t busid)
 {
     volatile uint32_t count = 0U;
@@ -504,8 +512,8 @@ int usb_dc_init(uint8_t busid)
     }
 
     USB_LOG_INFO("dwc2 has %d endpoints and dfifo depth(32-bit words) is %d\r\n",
-                 g_dwc2_udc[busid].hw_params.num_dev_ep + 1,
-                 g_dwc2_udc[busid].user_params.total_fifo_size);
+                 (int)(g_dwc2_udc[busid].hw_params.num_dev_ep + 1),
+                 (int)g_dwc2_udc[busid].user_params.total_fifo_size);
 
     USB_OTG_GLB->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
 
@@ -846,20 +854,15 @@ int usbd_ep_clear_stall(uint8_t busid, const uint8_t ep)
             (g_dwc2_udc[busid].out_ep[ep_idx].ep_type == USB_ENDPOINT_TYPE_BULK)) {
             USB_OTG_OUTEP(ep_idx)->DOEPCTL |= USB_OTG_DOEPCTL_SD0PID_SEVNFRM; /* DATA0 */
         }
-        /* NE301 patch: bulk/interrupt OUT endpoints keep a read armed at
-         * all times (RNDIS/CDC re-arm inside every completion). If the
-         * host stalls the pipe inside the completion->re-arm window, the
-         * armed read is lost and NOTHING re-arms it afterwards: the
-         * endpoint sits idle forever, the class never sees another
-         * completion, and the netif goes permanently deaf (seen on the
-         * field as "ep:02 clear halt" followed by a dead stack). xfer_len
-         * == 0 means no transfer is pending — synthesize a zero-length
-         * completion so the class callback re-arms, exactly like the
-         * normal XFRC path (same IRQ context, same re-arm chain). */
+        /* NE301: if CLEAR_FEATURE arrived with no pending OUT read, remember
+         * to re-arm later from thread context. Do NOT start_read here — that
+         * races a host port-reset that often follows pipe recovery and can
+         * wedge EP0 DMA (seen as: clear halt → suspend → reset forever,
+         * never configured again). */
         if ((ep_idx != 0U) && (g_dwc2_udc[busid].out_ep[ep_idx].ep_type != USB_ENDPOINT_TYPE_ISOCHRONOUS) &&
             (g_dwc2_udc[busid].out_ep[ep_idx].xfer_len == 0U)) {
-            USB_LOG_WRN("ep:%02x clear halt with no pending read, re-arming\r\n", ep);
-            usbd_event_ep_out_complete_handler(busid, ep_idx, 0);
+            g_dwc2_out_rearm_pending[busid] |= (uint16_t)(1u << ep_idx);
+            USB_LOG_DBG("ep:%02x clear halt: defer OUT re-arm\r\n", ep);
         }
     } else {
         USB_OTG_INEP(ep_idx)->DIEPCTL &= ~USB_OTG_DIEPCTL_STALL;
@@ -1180,9 +1183,20 @@ process_setup:
             USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_USBRST;
             USB_OTG_DEV->DCTL &= ~USB_OTG_DCTL_RWUSIG;
 
+            /* Ungate PHY/HCLK in case suspend left PCGCCTL asserted — a
+             * clock-gated core after reset yields silent EP0 failures. */
+            USB_OTG_PCGCCTL = 0U;
+
+            /* Drop any deferred OUT re-arms: endpoints are gone until
+             * SET_CONFIGURATION; class CONFIGURED handlers re-arm fresh. */
+            g_dwc2_out_rearm_pending[busid] = 0;
+
             dwc2_flush_txfifo(busid, 0x10U);
             dwc2_flush_rxfifo(busid);
 
+            /* Match upstream: issue EPDIS/SNAK and clear state without
+             * busy-waiting in this IRQ. Spinning here delayed ENUMDNE /
+             * EP0 SETUP handling and made Windows abort enumeration. */
             for (uint8_t i = 0U; i < (g_dwc2_udc[busid].hw_params.num_dev_ep + 1); i++) {
                 if (i == 0U) {
                     USB_OTG_INEP(i)->DIEPCTL = USB_OTG_DIEPCTL_SNAK;
@@ -1254,4 +1268,68 @@ process_setup:
             USB_OTG_GLB->GOTGINT |= temp;
         }
     }
+}
+
+int usbd_dwc2_ep_xfer_pending(uint8_t busid, uint8_t ep)
+{
+    uint8_t ep_idx = USB_EP_GET_IDX(ep);
+
+    if (busid >= CONFIG_USBDEV_MAX_BUS || ep_idx >= 16U) {
+        return 0;
+    }
+    if (USB_EP_DIR_IS_OUT(ep)) {
+        return g_dwc2_udc[busid].out_ep[ep_idx].xfer_len != 0U;
+    }
+    return g_dwc2_udc[busid].in_ep[ep_idx].xfer_len != 0U;
+}
+
+void usbd_dwc2_service_out_rearms(uint8_t busid)
+{
+    uint16_t pending;
+    uint8_t ep_idx;
+
+    if (busid >= CONFIG_USBDEV_MAX_BUS) {
+        return;
+    }
+    if (!usb_device_is_configured(busid)) {
+        return;
+    }
+
+    pending = g_dwc2_out_rearm_pending[busid];
+    g_dwc2_out_rearm_pending[busid] = 0;
+    if (pending == 0U) {
+        return;
+    }
+
+    for (ep_idx = 1U; ep_idx < 16U; ep_idx++) {
+        if ((pending & (uint16_t)(1u << ep_idx)) == 0U) {
+            continue;
+        }
+        /* Skip if a real OUT read was armed after CLEAR_FEATURE — a
+         * spurious zero-length complete would double-arm / drop the
+         * in-flight DMA buffer. */
+        if (g_dwc2_udc[busid].out_ep[ep_idx].xfer_len != 0U) {
+            continue;
+        }
+        if (USB_OTG_OUTEP(ep_idx)->DOEPCTL & USB_OTG_DOEPCTL_EPENA) {
+            continue;
+        }
+        /* Zero-length completion → class callback re-arms its OUT read. */
+        usbd_event_ep_out_complete_handler(busid, ep_idx, 0);
+    }
+}
+
+int usbd_soft_reconnect(uint8_t busid)
+{
+    if (busid >= CONFIG_USBDEV_MAX_BUS) {
+        return -1;
+    }
+
+    /* Soft-disconnect: host sees detach. Keep GINT enabled so the subsequent
+     * attach still delivers USBRST/ENUMDNE. */
+    USB_OTG_DEV->DCTL |= USB_OTG_DCTL_SDIS;
+    usbd_dwc2_delay_ms(50);
+    USB_OTG_PCGCCTL = 0U;
+    USB_OTG_DEV->DCTL &= ~USB_OTG_DCTL_SDIS;
+    return 0;
 }

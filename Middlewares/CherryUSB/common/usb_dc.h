@@ -202,6 +202,24 @@ void usbd_execute_test_mode(uint8_t busid, uint8_t test_mode);
 /* called by user */
 void USBD_IRQHandler(uint8_t busid);
 
+/**
+ * @brief Drain deferred OUT re-arms after CLEAR_FEATURE(ENDPOINT_HALT)
+ * @details Call from thread context while the device is configured. Safe no-op
+ *          when nothing is pending. NE301: pairs with usb_dc_dwc2 clear_stall
+ *          which must not start_read from the EP0 path.
+ */
+void usbd_dwc2_service_out_rearms(uint8_t busid);
+
+/** Nonzero when this endpoint has a transfer programmed (xfer_len != 0). */
+int usbd_dwc2_ep_xfer_pending(uint8_t busid, uint8_t ep);
+
+/**
+ * @brief Pulse DCTL.SDIS to force the host to fully re-enumerate
+ * @details Thread context only. Used after a reset storm leaves the device
+ *          stuck at address 0 / cfg 0 while the host keeps retrying.
+ */
+int usbd_soft_reconnect(uint8_t busid);
+
 #ifdef __cplusplus
 }
 #endif

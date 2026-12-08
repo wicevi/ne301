@@ -344,7 +344,7 @@ static int rndis_query_cmd_handler(uint8_t *data, uint32_t len)
         default:
             resp->Status = RNDIS_STATUS_FAILURE;
             infomation_len = 0;
-            USB_LOG_WRN("Unhandled query for Object ID 0x%x\r\n", cmd->Oid);
+            USB_LOG_WRN("Unhandled query for Object ID 0x%x\r\n", (unsigned int)cmd->Oid);
             break;
     }
 
@@ -394,7 +394,7 @@ static int rndis_set_cmd_handler(uint8_t *data, uint32_t len)
         case OID_PNP_ENABLE_WAKE_UP:
         default:
             resp->Status = RNDIS_STATUS_FAILURE;
-            USB_LOG_WRN("Unhandled query for Object ID 0x%x\r\n", cmd->Oid);
+            USB_LOG_WRN("Unhandled query for Object ID 0x%x\r\n", (unsigned int)cmd->Oid);
             break;
     }
 
@@ -477,6 +477,15 @@ void rndis_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
     (void)busid;
     (void)ep;
 
+    /* Zero-length completion is synthesized by usbd_ep_clear_stall when the
+     * host CLEARs ENDPOINT_HALT with no armed OUT read — re-arm only, do not
+     * parse the stale RX buffer as an RNDIS packet (MessageLength==0 would
+     * otherwise pass the length check and corrupt g_rndis_rx_data_buffer). */
+    if (nbytes == 0) {
+        usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
+        return;
+    }
+
     hdr = (rndis_data_packet_t *)g_rndis_rx_data_buffer;
     if ((hdr->MessageType != REMOTE_NDIS_PACKET_MSG) || (nbytes < hdr->MessageLength)) {
         usbd_rndis_start_read((uint8_t *)g_rndis_rx_data_buffer, g_rndis_rx_total_length);
@@ -538,6 +547,29 @@ int usbd_rndis_start_read(uint8_t *buf, uint32_t len)
     g_rndis_rx_total_length = len;
     g_rndis_rx_data_length = 0;
     return usbd_ep_start_read(0, rndis_ep_data[RNDIS_OUT_EP_IDX].ep_addr, buf, len);
+}
+
+int usbd_rndis_rx_pending(void)
+{
+    return g_rndis_rx_data_length != 0U;
+}
+
+int usbd_rndis_tx_pending(void)
+{
+    return g_rndis_tx_data_length != 0U;
+}
+
+void usbd_rndis_tx_abort(void)
+{
+    g_rndis_tx_data_length = 0;
+}
+
+void usbd_rndis_kick_rx(void)
+{
+    if (!usb_device_is_configured(0) || g_rndis_rx_data_length != 0U) {
+        return;
+    }
+    (void)usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
 }
 
 #ifdef CONFIG_USBDEV_RNDIS_USING_LWIP

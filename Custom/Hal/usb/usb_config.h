@@ -62,6 +62,15 @@
 #define CONFIG_USBDEV_EP0_STACKSIZE 2048
 #endif
 
+/* EP0 thread intentionally OFF. CherryUSB's EP0 thread posts only an event
+ * type to a depth-1 mq while the setup packet lives in a shared buffer:
+ * a bus reset that arrives while usbd_ep0 is still handling the previous
+ * SETUP races the hardware reopen and drops the next GET_DESCRIPTOR, so
+ * the device stays cfg:0 across Windows' ~5.6s port-reset retries. EP0
+ * stays in IRQ; heavy work (netif, printf, OUT re-arm) is already deferred
+ * off that path. */
+/* #define CONFIG_USBDEV_EP0_THREAD */
+
 /* Composite device: RNDIS NIC (lwip pbuf IO) + CDC-ACM console. */
 #define CONFIG_USBDEV_RNDIS_USING_LWIP
 

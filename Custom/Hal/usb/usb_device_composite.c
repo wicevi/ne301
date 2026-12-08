@@ -405,6 +405,20 @@ static const struct usb_descriptor composite_descriptor = {
 static struct netif rndis_dev_netif = { .name = {'u', 'd'} };
 static volatile uint8_t g_dev_inited;
 static volatile uint8_t g_dev_configured;
+/* Deferred USB bus events: usbd_event_handler runs in DWC2 IRQ context.
+ * printf + nm_report_netif_event (mutex + subscriber callbacks) must NOT
+ * run there — under a Windows reset storm they delay EP0 setup handling
+ * and the host keeps resetting forever ("device abnormal"). Worker drains
+ * these bits. */
+#define DEV_EVT_LINK_UP      (1u << 0)
+#define DEV_EVT_LINK_DOWN    (1u << 1)
+#define DEV_EVT_ARM_CDC      (1u << 2)
+#define DEV_EVT_LOG_RESET    (1u << 3)
+#define DEV_EVT_LOG_CFG      (1u << 4)
+#define DEV_EVT_LOG_SUSPEND  (1u << 5)
+#define DEV_EVT_LOG_RESUME   (1u << 6)
+#define DEV_EVT_LOG_DISC     (1u << 7)
+static volatile uint8_t g_dev_evt_pending;
 /* Host stopped driving the bus (unplug-as-suspend, or host sleep): suppress
  * new transfers until RESUME/RESET. */
 static volatile uint8_t g_dev_suspended;
@@ -904,7 +918,76 @@ static void usb_dev_worker(void *argument)
         /* Fast path for RNDIS rx; everything else rides the same timeout. */
         (void)osSemaphoreAcquire(g_cdc_console_sem, 10);
 
+        /* Drain bus events deferred from IRQ (see usbd_event_handler). */
+        {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            uint8_t pending = g_dev_evt_pending;
+            g_dev_evt_pending = 0;
+            __set_PRIMASK(primask);
+
+            if (pending & DEV_EVT_LOG_CFG) {
+                printf("[USB-DEV] bus0: configured\r\n");
+            }
+            if (pending & DEV_EVT_LOG_RESET) {
+                /* Bus reset is a NORMAL step of USB enumeration — the host
+                 * often issues several before SET_CONFIGURATION. Do not
+                 * treat unconfigured resets as a "storm" or soft-reconnect;
+                 * that aborts the in-progress enum and loops forever. */
+                printf("[USB-DEV] bus0: reset (cfg=%u)\r\n",
+                       (unsigned)g_dev_configured);
+            }
+            if (pending & DEV_EVT_LOG_DISC) {
+                printf("[USB-DEV] bus0: disconnected\r\n");
+            }
+            if (pending & DEV_EVT_LOG_SUSPEND) {
+                printf("[USB-DEV] bus0: suspend\r\n");
+            }
+            if (pending & DEV_EVT_LOG_RESUME) {
+                printf("[USB-DEV] bus0: resume\r\n");
+            }
+            /* CONFIGURED→UP and RESET/DISC→DOWN can both land in one drain
+             * window. Report the post-window cfg once so a reset-last
+             * storm cannot still emit LINK_UP after g_dev_configured=0. */
+            if (pending & (DEV_EVT_LINK_DOWN | DEV_EVT_LINK_UP)) {
+                nm_report_netif_event(NETIF_NAME_USB_DEV,
+                                      g_dev_configured ? NETIF_EVT_LINK_UP
+                                                       : NETIF_EVT_LINK_DOWN,
+                                      NULL);
+            }
+            if ((pending & DEV_EVT_ARM_CDC) && g_dev_configured) {
+                cdc_acm_bulk_out(0, CDC_OUT_EP, 0);
+            }
+        }
+
+        if (g_dev_configured && !g_dev_suspended) {
+            /* Lost completion: software still owns the IN, controller does not.
+             * Leaving these set is the silent "sus:0, counters frozen" hang —
+             * host keeps the NIC and COM, every later transfer NAKs. */
+            if (g_cdc_ep_tx_busy && !usbd_dwc2_ep_xfer_pending(0, CDC_IN_EP)) {
+                g_cdc_ep_tx_busy = 0;
+            }
+            if (g_rndis_active && usbd_rndis_tx_pending() &&
+                !usbd_dwc2_ep_xfer_pending(0, RNDIS_IN_EP)) {
+                usbd_rndis_tx_abort();
+                g_rndis_tx_busy = 0;
+                if (g_rndis_tx_sem != NULL) {
+                    (void)osSemaphoreRelease(g_rndis_tx_sem);
+                }
+            }
+            /* OUT read dropped (clear-halt window, or eth_rx never re-armed). */
+            if (g_rndis_active && !usbd_rndis_rx_pending() &&
+                !usbd_dwc2_ep_xfer_pending(0, RNDIS_OUT_EP)) {
+                usbd_rndis_kick_rx();
+            }
+            if (!usbd_dwc2_ep_xfer_pending(0, CDC_OUT_EP)) {
+                cdc_acm_bulk_out(0, CDC_OUT_EP, 0);
+            }
+        }
+
         if (g_dev_configured) {
+            /* Drain CLEAR_FEATURE-deferred OUT re-arms (see usb_dc_dwc2). */
+            usbd_dwc2_service_out_rearms(0);
             rndis_dev_input_poll();
         }
 
@@ -940,55 +1023,59 @@ static struct usbd_interface intf_rndis1;
 static struct usbd_interface intf_acm0;
 static struct usbd_interface intf_acm1;
 
-static const char *dev_event_name(uint8_t event)
-{
-    switch (event) {
-        case USBD_EVENT_INIT: return "init";
-        case USBD_EVENT_DEINIT: return "deinit";
-        case USBD_EVENT_RESET: return "reset";
-        case USBD_EVENT_CONNECTED: return "connected";
-        case USBD_EVENT_DISCONNECTED: return "disconnected";
-        case USBD_EVENT_CONFIGURED: return "configured";
-        case USBD_EVENT_SUSPEND: return "suspend";
-        case USBD_EVENT_RESUME: return "resume";
-        default: return "other";
-    }
-}
-
 static void usbd_event_handler(uint8_t busid, uint8_t event)
 {
-    printf("[USB-DEV] bus%u: %s\r\n", busid, dev_event_name(event));
+    /* IRQ context (DWC2 USBD_IRQHandler). Only touch atomics / flags here;
+     * logging and netif fan-out run on usb_dev_worker. */
+    (void)busid;
+    uint8_t wake = 0;
+
     switch (event) {
         case USBD_EVENT_CONFIGURED:
             g_dev_configured = 1;
             g_dev_suspended = 0;
-            /* Host enumerated us: the RNDIS/CDC link to the PC is alive. */
-            nm_report_netif_event(NETIF_NAME_USB_DEV, NETIF_EVT_LINK_UP, NULL);
-            /* RNDIS arms its own first read via its notify handler. Arm the
-             * CDC console OUT endpoint here (no auto-arm for CDC-ACM). */
-            cdc_acm_bulk_out(busid, CDC_OUT_EP, 0);
+            /* RNDIS arms its first read in its class notify (also IRQ).
+             * CDC OUT arm + LINK_UP + log are deferred. */
+            g_dev_evt_pending |= (uint8_t)(DEV_EVT_LINK_UP | DEV_EVT_ARM_CDC | DEV_EVT_LOG_CFG);
+            wake = 1;
             break;
         case USBD_EVENT_SUSPEND:
             /* Host stopped driving the bus: cable pulled (device IP sees
              * unplug as suspend) or host sleep. Stop NEW transfers; in-flight
              * ones complete (or die silently) — tx gates stay bounded. */
             g_dev_suspended = 1;
+            g_dev_evt_pending |= DEV_EVT_LOG_SUSPEND;
+            wake = 1;
             break;
         case USBD_EVENT_RESUME:
             g_dev_suspended = 0;
+            g_dev_evt_pending |= DEV_EVT_LOG_RESUME;
+            wake = 1;
             break;
         case USBD_EVENT_RESET:
+            g_dev_configured = 0;
+            g_dev_suspended = 0;
+            g_cdc_ep_tx_busy = 0;
+            g_rndis_tx_busy = 0;
+            /* Coalesce: a reset storm only needs one LINK_DOWN + one log
+             * once the worker runs. Suspend alone is NOT reported. */
+            g_dev_evt_pending |= (uint8_t)(DEV_EVT_LINK_DOWN | DEV_EVT_LOG_RESET);
+            wake = 1;
+            break;
         case USBD_EVENT_DISCONNECTED:
             g_dev_configured = 0;
             g_dev_suspended = 0;
             g_cdc_ep_tx_busy = 0;
             g_rndis_tx_busy = 0;
-            /* Bus reset or cable gone. Suspend alone is NOT reported — the
-             * host may just be sleeping. */
-            nm_report_netif_event(NETIF_NAME_USB_DEV, NETIF_EVT_LINK_DOWN, NULL);
+            g_dev_evt_pending |= (uint8_t)(DEV_EVT_LINK_DOWN | DEV_EVT_LOG_DISC);
+            wake = 1;
             break;
         default:
             break;
+    }
+
+    if (wake && g_cdc_console_sem != NULL) {
+        (void)osSemaphoreRelease(g_cdc_console_sem);
     }
 }
 
@@ -1159,8 +1246,15 @@ int usb_cherry_device_request_from_client(const char *ip_str)
 void usb_cherry_device_diag(char *buf, int buflen)
 {
     snprintf(buf, buflen,
-             "cfg:%d rx:%lu(ip4:%lu arp:%lu v6:%lu) tx:%lu drop:%lu indone:%lu inlen:%lu ip:%s",
+             "cfg:%d sus:%d cdc_tx:%u rndis_tx:%u ep02:%d ep81:%d ep04:%d ep85:%d rx:%lu(ip4:%lu arp:%lu v6:%lu) tx:%lu drop:%lu indone:%lu inlen:%lu ip:%s",
              g_dev_configured,
+             g_dev_suspended,
+             (unsigned)g_cdc_ep_tx_busy,
+             (unsigned)g_rndis_tx_busy,
+             usbd_dwc2_ep_xfer_pending(0, RNDIS_OUT_EP),
+             usbd_dwc2_ep_xfer_pending(0, RNDIS_IN_EP),
+             usbd_dwc2_ep_xfer_pending(0, CDC_OUT_EP),
+             usbd_dwc2_ep_xfer_pending(0, CDC_IN_EP),
              (unsigned long)g_stat_rndis_rx_frames,
              (unsigned long)g_stat_rx_ipv4,
              (unsigned long)g_stat_rx_arp,
@@ -1199,7 +1293,7 @@ static void usb_dev_boot_task(void *argument)
     usb_config_t usb_cfg;
     if (json_config_get_usb_config(&usb_cfg) == AICAM_OK &&
         usb_cfg.device_enable != AICAM_TRUE) {
-        printf("[USB-DEV] boot: disabled by config (usb.device_enable=0), skipping init\r\n");
+        LOG_HAL_INFO("[USB-DEV] boot: disabled by config (usb.device_enable=0), skipping init");
         osThreadTerminate(osThreadGetId());
         return;
     }

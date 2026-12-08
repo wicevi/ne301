@@ -737,8 +737,8 @@ int usb_hc_init(struct usbh_bus *bus)
     }
 
     USB_LOG_INFO("dwc2 has %d channels and dfifo depth(32-bit words) is %d\r\n",
-                 g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels,
-                 g_dwc2_hcd[bus->hcd.hcd_id].user_params.total_fifo_size);
+                 (int)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels,
+                 (int)g_dwc2_hcd[bus->hcd.hcd_id].user_params.total_fifo_size);
 
     USB_ASSERT_MSG(g_dwc2_hcd[bus->hcd.hcd_id].hw_params.arch == GHWCFG2_INT_DMA_ARCH, "This dwc2 version does not support dma mode, so stop working");
     USB_ASSERT_MSG((g_dwc2_hcd[bus->hcd.hcd_id].user_params.host_rx_fifo_size +
