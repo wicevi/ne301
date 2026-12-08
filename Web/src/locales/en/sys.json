@@ -428,6 +428,8 @@
       "dn_schedule_note": "Inside the time range the device goes to NIGHT mode (IR night vision); outside it stays in DAY mode (color).",
       "ls_night_threshold_tip": "Switches to night mode (IR) when ambient brightness falls to or below this value.",
       "ls_day_threshold_tip": "In night mode, switches back to day mode (color) when brightness reaches or exceeds this value. Between the two thresholds the mode is held to avoid flickering.",
+      "ls_threshold_order_note": "Brightness to enter night must be lower than brightness to return to day; the band between them holds the current mode to avoid flickering.",
+      "ls_threshold_order_error": "Brightness to enter night must be lower than brightness to return to day",
       "isp_mode_realtime_hint": "Applies instantly, no reboot needed",
       "auto_source": "Auto switch source",
       "source_time": "Custom time range",

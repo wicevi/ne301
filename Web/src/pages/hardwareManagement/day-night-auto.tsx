@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLingui } from '@lingui/react';
+import { toast } from 'sonner';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Separator } from '@/components/ui/separator';
@@ -25,6 +26,9 @@ const DEFAULT_CONFIG: DayNightConfig = {
 };
 
 const pad2 = (n: number) => n.toString().padStart(2, '0');
+
+const clampPct = (raw: number) =>
+  Math.max(0, Math.min(100, Number.isFinite(raw) ? Math.round(raw) : 0));
 
 /**
  * Live ambient-light percentage: polls the day/night status once per second.
@@ -88,6 +92,9 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
   const [cfg, setCfg] = useState<DayNightConfig>(DEFAULT_CONFIG);
   const [startTime, setStartTime] = useState('18:00');
   const [endTime, setEndTime] = useState('06:00');
+  /* Draft strings while typing — never POST until blur commits a valid pair. */
+  const [nightDraft, setNightDraft] = useState<string | null>(null);
+  const [dayDraft, setDayDraft] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -110,9 +117,22 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
     const next = { ...cfg, ...p };
     setCfg(next);
     try {
-      await setDayNightConfigReq(p);
-    } catch (e) {
-      console.error('setDayNight', e);
+      /* skipErrorToast: map order/range failures to customer-facing copy below. */
+      await setDayNightConfigReq(p, { skipErrorToast: true });
+    } catch (e: any) {
+      const msg = String(e?.data?.message || e?.message || '');
+      if (/enter night|night_threshold|day_threshold|lower than/i.test(msg)) {
+        toast.error(i18n._('sys.hardware_management.ls_threshold_order_error'));
+      } else {
+        console.error('setDayNight', e);
+      }
+      /* Reload committed values so the inputs match device state. */
+      try {
+        const res = await getDayNightConfigReq();
+        if (res.data) setCfg(res.data);
+      } catch { /* keep optimistic cfg */ }
+      setNightDraft(null);
+      setDayDraft(null);
     }
   };
 
@@ -127,8 +147,39 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
     patch({ custom_schedule: sched });
   };
 
-  const setLsThreshold = (key: 'night_threshold' | 'day_threshold', v: number) => {
-    patch({ light_sensor: { ...cfg.light_sensor, [key]: v } });
+  /** Commit one threshold on blur; compare against the other draft if present. */
+  const commitThreshold = (which: 'night' | 'day', rawText: string) => {
+    const night = clampPct(
+      which === 'night'
+        ? Number(rawText)
+        : Number(nightDraft ?? cfg.light_sensor.night_threshold),
+    );
+    const day = clampPct(
+      which === 'day'
+        ? Number(rawText)
+        : Number(dayDraft ?? cfg.light_sensor.day_threshold),
+    );
+
+    if (night >= day) {
+      toast.error(i18n._('sys.hardware_management.ls_threshold_order_error'));
+      /* Revert drafts to last saved values — do not POST. */
+      setNightDraft(null);
+      setDayDraft(null);
+      return;
+    }
+
+    if (
+      night === cfg.light_sensor.night_threshold &&
+      day === cfg.light_sensor.day_threshold
+    ) {
+      setNightDraft(null);
+      setDayDraft(null);
+      return;
+    }
+
+    setNightDraft(null);
+    setDayDraft(null);
+    patch({ light_sensor: { night_threshold: night, day_threshold: day } });
   };
 
   if (logic === 'schedule') {
@@ -154,6 +205,9 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
   }
 
   /* logic === 'adaptive' */
+  const nightValue = nightDraft ?? String(cfg.light_sensor.night_threshold);
+  const dayValue = dayDraft ?? String(cfg.light_sensor.day_threshold);
+
   return (
     <>
       <Separator />
@@ -165,10 +219,10 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
           className="w-24 text-right"
           type="number"
           min={0}
-          max={100}
-          value={cfg.light_sensor.night_threshold}
-          onChange={e => setLsThreshold('night_threshold', Number((e.target as HTMLInputElement).value))}
-          onBlur={e => setLsThreshold('night_threshold', Math.max(0, Math.min(100, Number((e.target as HTMLInputElement).value) || 0)))}
+          max={99}
+          value={nightValue}
+          onChange={e => setNightDraft((e.target as HTMLInputElement).value)}
+          onBlur={e => commitThreshold('night', (e.target as HTMLInputElement).value)}
         />
       </div>
       <Separator />
@@ -177,12 +231,16 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
         <Input
           className="w-24 text-right"
           type="number"
-          min={0}
+          min={1}
           max={100}
-          value={cfg.light_sensor.day_threshold}
-          onChange={e => setLsThreshold('day_threshold', Number((e.target as HTMLInputElement).value))}
-          onBlur={e => setLsThreshold('day_threshold', Math.max(0, Math.min(100, Number((e.target as HTMLInputElement).value) || 0)))}
+          value={dayValue}
+          onChange={e => setDayDraft((e.target as HTMLInputElement).value)}
+          onBlur={e => commitThreshold('day', (e.target as HTMLInputElement).value)}
         />
+      </div>
+      <div className="flex items-start gap-1 rounded-md bg-amber-50 p-2 text-xs text-amber-700">
+        <SvgIcon className="h-4 w-4 shrink-0 mt-0.5" icon="info" />
+        <span>{i18n._('sys.hardware_management.ls_threshold_order_note')}</span>
       </div>
     </>
   );
