@@ -2953,18 +2953,34 @@ aicam_result_t device_day_night_config_handler(http_handler_context_t *ctx) {
             }
         }
 
-        /* light sensor thresholds */
+        /* light sensor thresholds — night must stay strictly below day so the
+         * hold band between them (dn_eval_light_sensor) is non-empty. */
         cJSON *ls = cJSON_GetObjectItem(req, "light_sensor");
         if (ls && cJSON_IsObject(ls)) {
             cJSON *n = cJSON_GetObjectItem(ls, "night_threshold");
             cJSON *d = cJSON_GetObjectItem(ls, "day_threshold");
             if (n && cJSON_IsNumber(n)) {
                 double v = cJSON_GetNumberValue(n);
-                if (v >= 0 && v <= 100) cfg.light_sensor_night_threshold = (uint8_t)v;
+                if (v < 0.0 || v > 100.0) {
+                    cJSON_Delete(req);
+                    return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                              "night_threshold must be 0-100");
+                }
+                cfg.light_sensor_night_threshold = (uint8_t)v;
             }
             if (d && cJSON_IsNumber(d)) {
                 double v = cJSON_GetNumberValue(d);
-                if (v >= 0 && v <= 100) cfg.light_sensor_day_threshold = (uint8_t)v;
+                if (v < 0.0 || v > 100.0) {
+                    cJSON_Delete(req);
+                    return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                              "day_threshold must be 0-100");
+                }
+                cfg.light_sensor_day_threshold = (uint8_t)v;
+            }
+            if (cfg.light_sensor_night_threshold >= cfg.light_sensor_day_threshold) {
+                cJSON_Delete(req);
+                return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                          "Brightness to enter night must be lower than brightness to return to day");
             }
         }
 

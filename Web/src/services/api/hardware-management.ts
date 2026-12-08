@@ -112,7 +112,10 @@ const hardwareManagement = {
     getLightConfigReq: () => request.get('/api/v1/device/light/config'),
     setLightConfigReq: (data: SetLightConfigReq) => request.post('/api/v1/device/light/config', data),
     getDayNightConfigReq: () => request.get<DayNightConfig>('/api/v1/device/day-night/config'),
-    setDayNightConfigReq: (data: Partial<DayNightConfig>) => request.post('/api/v1/device/day-night/config', data),
+    setDayNightConfigReq: (
+        data: Partial<DayNightConfig>,
+        config?: { skipErrorToast?: boolean },
+    ) => request.post('/api/v1/device/day-night/config', data, config),
     getDayNightStatusReq: () => request.get<DayNightStatus>('/api/v1/device/day-night/status'),
 }
 

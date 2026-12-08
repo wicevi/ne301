@@ -1442,6 +1442,10 @@ aicam_result_t device_service_day_night_set_config(const day_night_config_t *con
         config->day_scene > IMAGE_ISP_MODE_INDOOR) {
         return AICAM_ERROR_INVALID_PARAM;
     }
+    /* Ambient-light hysteresis needs a non-empty hold band. */
+    if (config->light_sensor_night_threshold >= config->light_sensor_day_threshold) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
 
     aicam_bool_t mode_followed_scene = AICAM_FALSE;
     if (osMutexAcquire(g_device_service.day_night_mtx, osWaitForever) == osOK) {

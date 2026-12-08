@@ -427,6 +427,8 @@
       "dn_schedule_note": "时间段内进入黑夜模式（红外夜视），时间段外为白天模式（彩色）。",
       "ls_night_threshold_tip": "环境亮度 ≤ 该值时切换到黑夜模式（红外夜视）。",
       "ls_day_threshold_tip": "黑夜模式下环境亮度 ≥ 该值时切回白天模式（彩色）。两个阈值之间的区域保持当前模式，避免频繁切换。",
+      "ls_threshold_order_note": "「进入黑夜」的亮度必须低于「回到白天」的亮度，中间一段保持当前模式，避免来回切换。",
+      "ls_threshold_order_error": "「进入黑夜」的亮度必须低于「回到白天」的亮度",
       "isp_mode_realtime_hint": "切换实时生效，无需重启",
       "auto_source": "自动判断源",
       "source_time": "自定义时间段",
