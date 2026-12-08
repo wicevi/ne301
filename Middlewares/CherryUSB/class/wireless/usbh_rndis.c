@@ -70,7 +70,8 @@ static int usbh_rndis_parse_resp(struct usbh_rndis *rndis_class)
 
     resp_generic = (rndis_generic_msg_t *)g_rndis_buf;
     if (resp_generic->MessageLength != ret) {
-        USB_LOG_ERR("resp length error, expect: %d, actual: %d\r\n", resp_generic->MessageLength, ret);
+        USB_LOG_ERR("resp length error, expect: %d, actual: %d\r\n",
+                    (int)resp_generic->MessageLength, ret);
         return -USB_ERR_RANGE;
     }
 

@@ -268,7 +268,8 @@ static void dwc2_set_txfifo(uint8_t busid, uint8_t fifo, uint16_t size)
         USB_OTG_GLB->DIEPTXF[fifo - 1U] = ((uint32_t)size << 16) | tx_offset;
     }
 
-    USB_LOG_INFO("fifo%d size:%04x, offset:%04x\r\n", fifo, size, tx_offset);
+    USB_LOG_INFO("fifo%d size:%04x, offset:%04x\r\n",
+                 (int)fifo, (unsigned int)size, (unsigned int)tx_offset);
 }
 
 static uint8_t dwc2_get_devspeed(uint8_t busid)

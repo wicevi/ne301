@@ -22,7 +22,8 @@
 #define CONFIG_USB_PRINTF(...) printf(__VA_ARGS__)
 
 #ifndef CONFIG_USB_DBG_LEVEL
-#define CONFIG_USB_DBG_LEVEL USB_DBG_INFO
+/* WARNING+: drops [I/USB] dwc2 fifo dumps / enum chatter on the console. */
+#define CONFIG_USB_DBG_LEVEL USB_DBG_WARNING
 #endif
 
 /* Plain serial console: no ANSI colors in USB logs. */

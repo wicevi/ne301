@@ -37,8 +37,17 @@
 #include "u0_module.h"
 #include "system_service.h"
 #include "json_config_mgr.h"
-#include "netif_manager.h"
 #include "netif_manager.h"   /* ud netif glue + LINK_UP/DOWN event reports */
+
+/* Routine bus/console chatter. Set to 1 to re-enable [USB-DEV] debug prints. */
+#ifndef USB_DEV_VERBOSE
+#define USB_DEV_VERBOSE 0
+#endif
+#if USB_DEV_VERBOSE
+#define USB_DEV_DBG(...) printf(__VA_ARGS__)
+#else
+#define USB_DEV_DBG(...) do { } while (0)
+#endif
 
 /*!< RNDIS function endpoints */
 #define RNDIS_IN_EP  0x81
@@ -312,7 +321,7 @@ static void udhcp_start(void)
         strcpy(c_ip, ip4addr_ntoa(&g_ud_client_ip));
         strcpy(s_ip, ip4addr_ntoa(&g_ud_server_ip));
         strcpy(m_ip, ip4addr_ntoa(&g_ud_netmask));
-        printf("[USB-DEV] mini-dhcps: serving %s (device %s/%s)\r\n", c_ip, s_ip, m_ip);
+        USB_DEV_DBG("[USB-DEV] mini-dhcps: serving %s (device %s/%s)\r\n", c_ip, s_ip, m_ip);
     }
 }
 
@@ -895,7 +904,7 @@ void usbd_cdc_acm_set_dtr(uint8_t busid, uint8_t intf, bool dtr)
 {
     (void)busid;
     (void)intf;
-    printf("[USB-DEV] console port %s\r\n", dtr ? "opened" : "closed");
+    USB_DEV_DBG("[USB-DEV] console port %s\r\n", dtr ? "opened" : "closed");
 }
 
 /*
@@ -927,24 +936,24 @@ static void usb_dev_worker(void *argument)
             __set_PRIMASK(primask);
 
             if (pending & DEV_EVT_LOG_CFG) {
-                printf("[USB-DEV] bus0: configured\r\n");
+                USB_DEV_DBG("[USB-DEV] bus0: configured\r\n");
             }
             if (pending & DEV_EVT_LOG_RESET) {
                 /* Bus reset is a NORMAL step of USB enumeration — the host
                  * often issues several before SET_CONFIGURATION. Do not
                  * treat unconfigured resets as a "storm" or soft-reconnect;
                  * that aborts the in-progress enum and loops forever. */
-                printf("[USB-DEV] bus0: reset (cfg=%u)\r\n",
-                       (unsigned)g_dev_configured);
+                USB_DEV_DBG("[USB-DEV] bus0: reset (cfg=%u)\r\n",
+                            (unsigned)g_dev_configured);
             }
             if (pending & DEV_EVT_LOG_DISC) {
-                printf("[USB-DEV] bus0: disconnected\r\n");
+                USB_DEV_DBG("[USB-DEV] bus0: disconnected\r\n");
             }
             if (pending & DEV_EVT_LOG_SUSPEND) {
-                printf("[USB-DEV] bus0: suspend\r\n");
+                USB_DEV_DBG("[USB-DEV] bus0: suspend\r\n");
             }
             if (pending & DEV_EVT_LOG_RESUME) {
-                printf("[USB-DEV] bus0: resume\r\n");
+                USB_DEV_DBG("[USB-DEV] bus0: resume\r\n");
             }
             /* CONFIGURED→UP and RESET/DISC→DOWN can both land in one drain
              * window. Report the post-window cfg once so a reset-last
@@ -1145,8 +1154,8 @@ int usb_cherry_device_init_ex(int with_rndis)
         usb_cherry_device_deinit();
         return ret;
     }
-    printf("[USB-DEV] started: %s\r\n",
-           g_rndis_active ? "RNDIS + CDC console" : "CDC console only");
+    USB_DEV_DBG("[USB-DEV] started: %s\r\n",
+                g_rndis_active ? "RNDIS + CDC console" : "CDC console only");
     g_dev_inited = 1;
     return 0;
 }
@@ -1305,10 +1314,13 @@ static void usb_dev_boot_task(void *argument)
     int fast_wake = (system_service_requires_time_optimized_mode(src) == AICAM_TRUE);
 
     int ret = usb_cherry_device_init_ex(!fast_wake);
-    printf("[USB-DEV] boot: wake src %d (%s path) -> %s%s\r\n", (int)src,
-           fast_wake ? "fast-boot" : "config-mode",
-           fast_wake ? "CDC console" : "CDC console + RNDIS",
-           (ret == 0) ? "" : " FAILED");
+    if (ret != 0) {
+        printf("[USB-DEV] boot: wake src %d init failed: %d\r\n", (int)src, ret);
+    } else {
+        USB_DEV_DBG("[USB-DEV] boot: wake src %d (%s path) -> %s\r\n", (int)src,
+                    fast_wake ? "fast-boot" : "config-mode",
+                    fast_wake ? "CDC console" : "CDC console + RNDIS");
+    }
 
     osThreadTerminate(osThreadGetId());
 }
