@@ -32,15 +32,16 @@ void camera_ae_get_last(uint32_t *exposure_us, uint32_t *gain_mdb)
 int camera_ae_set_last(uint32_t exposure_us, uint32_t gain_mdb)
 {
     /* Clamp instead of reject: a rejected record made every following wake
-     * cold-start. Bounds = the SENSOR DRIVER's legal range (os04c10:
-     * exposure 0..33266us, gain up to 72000mdb), NOT the app-layer
+     * cold-start. Bounds = the driver range with the application gain cap:
+     * exposure 0..33266us, gain 0..20000mdB (20 dB - see OS04C10_GAIN_MAX,
+     * above it the PIR image is visibly noisy), NOT the app-layer
      * anti-flicker capture window: the AE itself operates across the full
      * driver range, and clamping restored seeds to the narrow app window
      * forced every out-of-window seed to re-converge on every wake. */
     if (exposure_us < 100U) exposure_us = 100U;               /* garbage guard */
     if (exposure_us > 40000U) exposure_us = 40000U;           /* > frame period */
     if (gain_mdb < GAIN_MIN) gain_mdb = GAIN_MIN;
-    if (gain_mdb > 72000U) gain_mdb = 72000U;                 /* driver ceiling */
+    if (gain_mdb > 20000U) gain_mdb = 20000U;                 /* application cap */
     s_ae_restart_state.sensorExposure = exposure_us;
     s_ae_restart_state.sensorGain = gain_mdb;
     s_ae_restart_state.sensorConfigured = 1;

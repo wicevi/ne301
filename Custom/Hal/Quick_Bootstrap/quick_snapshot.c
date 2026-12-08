@@ -37,7 +37,10 @@
 #define QS_AE_SEED_FIXED_E          30000U  /* us - the 307-era frozen value */
 #define QS_AE_SEED_FIXED_G          6185U   /* mdb */
 #define QS_AE_SEED_NIGHT_E          33000U  /* us - NIGHT converges with E at the ceiling */
-#define QS_AE_SEED_NIGHT_G          30000U  /* mdb - 30dB, biased into the dark cluster (field truths 30000~34000); still learned-free fixed start */
+#define QS_AE_SEED_NIGHT_G          20000U  /* mdb - 20dB: the application gain cap
+                                               (OS04C10_GAIN_MAX); higher gains were
+                                               visibly noisy on the PIR board. Still a
+                                               learned-free fixed start. */
 /* ---- adaptive verification budget ----
  * Downward AE convergence is slower than the base skip budget. Past the
  * base budget, keep waiting ONLY while |L-target| keeps shrinking (or while
@@ -48,12 +51,21 @@
 #define QS_VERIFY_EXT_STALL         3U
 /* Hidden progress: a blown-out or black frame cannot show that the AE is
  * stepping (the luma stays pinned until the frame leaves saturation), so a
- * coarse E/G step between samples counts as progress too - but only up to
- * this point measured from gate start. Field log 11-30: a 45dB dark seed
- * restored into a bright scene, luma pinned at 245 while the gain dropped
- * ~2dB/frame; the gate quit at the 337ms base budget, ~200ms before the
- * frame left saturation, and captured the white frame. */
-#define QS_VERIFY_PINNED_MAX_MS     800U
+ * coarse E/G step between samples counts as progress too. Field logs 11-30
+ * and 12-04: a dark-scene seed restored into a bright scene, luma pinned at
+ * 245 while the gain dropped ~2dB/frame. The gate used to require L to be
+ * bit-identical between samples and gave up 800ms after gate start; the
+ * 12-04 wake needed ~1.4-1.9s to come back in band. The L equality is gone
+ * (this branch is already the "luma did not improve" case) and the cap is
+ * raised to 2s, still bounded by QS_VERIFY_EXT_MAX_MS. */
+#define QS_VERIFY_PINNED_MAX_MS     2000U
+/* A start that is far off band - saturated, black, or more than three
+ * tolerances from the target - gets this budget instead of the base skip
+ * budget. The learned day seed can be the converged point of a much darker
+ * scene (field 12-04: the previous evening's 30000us/56dB restored into
+ * morning light). Only the give-up point moves; an in-band or clamped exit
+ * still returns immediately. */
+#define QS_VERIFY_SAT_BUDGET_MS     2000U
 /* What counts as "the AE is still stepping": a gain step of at least this
  * between two samples (fine settling steps are 300..500mdb and must NOT
  * count), or an exposure step of at least this share of the previous one. */
@@ -273,7 +285,10 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
             double db = 10.0 * log10((double)QS_AE_SEED_NIGHT_E / (double)cap);
             uint32_t comp_mdb = (uint32_t)(db * 1000.0);
             seed_g = QS_AE_SEED_NIGHT_G + comp_mdb;
-            if (seed_g > 70000U) seed_g = 70000U;
+            /* The exposure cut used to be paid back in gain; with the 20 dB
+             * application cap this compensation no longer buys anything, so
+             * the anti-blur scenes (10 ms cap) stay ~5 dB darker. Accepted. */
+            if (seed_g > 20000U) seed_g = 20000U;
         }
         (void)camera_ae_set_last(seed_e, seed_g);
         QT_TRACE("[QS] ", "ae seed (night) e=%lu g=%lu",
@@ -355,6 +370,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     uint32_t exp_ceiling = camera_exposure_ceiling_get();   /* AE-reachable max */
     /* ring of last E/G writes indexed by stats frame id, for attribution */
     struct { uint32_t fid; uint32_t e, g; } ring[8] = {0};
+    uint32_t eff_budget = budget_ms;   /* raised for a far-off start */
 
     if (out_luma) *out_luma = 0;
     if (out_tgt) *out_tgt = 0;
@@ -373,8 +389,9 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
         uint32_t e = 0, g = 0;
         int32_t d;
 
-        /* past the base budget: keep waiting only while converging */
-        if (elapsed >= budget_ms && stall >= QS_VERIFY_EXT_STALL) {
+        /* past the (possibly raised) budget: keep waiting only while
+         * converging */
+        if (elapsed >= eff_budget && stall >= QS_VERIFY_EXT_STALL) {
             break;
         }
 
@@ -387,6 +404,19 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
         ring[fid & 7U].fid = fid;
         ring[fid & 7U].e = e;
         ring[fid & 7U].g = g;
+
+        /* A far-off start (saturated, black, or > 3 tolerances from target)
+         * gets the long give-up point from the first sample it is seen in;
+         * the check repeats until the budget has been extended so a scene
+         * that only turns extreme a few frames later is covered too. */
+        if (eff_budget == budget_ms && QS_VERIFY_SAT_BUDGET_MS > budget_ms &&
+            (L >= 240U || L <= 8U ||
+             L > (uint8_t)(tgt + 3U * QS_VERIFY_TOL) ||
+             (tgt > 3U * QS_VERIFY_TOL && L < (uint8_t)(tgt - 3U * QS_VERIFY_TOL)))) {
+            eff_budget = QS_VERIFY_SAT_BUDGET_MS;
+            QT_TRACE("[QS] ", "verify budget up to %lums (far-off start L=%u)",
+                     (unsigned long)eff_budget, (unsigned)L);
+        }
 
         /* convergence progress tracker: |L-target| must keep shrinking */
         d = (int32_t)L - (int32_t)tgt;
@@ -404,18 +434,19 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
                     QT_TRACE("[QS] ", "verify extend (converging) L=%u",
                              (unsigned)L);
                 }
-            } else if (L == L_prev && ae_stepping &&
-                       elapsed < QS_VERIFY_PINNED_MAX_MS) {
+            } else if (ae_stepping && elapsed < QS_VERIFY_PINNED_MAX_MS) {
                 /* Hidden progress: the luma is pinned (blown-out or black
                  * frame) while the AE is still taking coarse steps. The image
                  * cannot change until the frame leaves saturation, so keep
                  * the gate alive until it does; from there on the regular
-                 * tracker takes over. Bounded by QS_VERIFY_PINNED_MAX_MS so
-                 * a scene that never leaves saturation still gives up. */
+                 * tracker takes over. No exact-L test: this branch already
+                 * means "the luma did not improve", and a saturated frame
+                 * wobbles by a level or two. Bounded by QS_VERIFY_PINNED_MAX_MS
+                 * so a scene that never leaves saturation still gives up. */
                 stall = 0;
                 if (elapsed >= budget_ms && !extended_from) {
                     extended_from = 1;
-                    QT_TRACE("[QS] ", "verify extend (ae stepping, L pinned) L=%u e=%lu g=%lu",
+                    QT_TRACE("[QS] ", "verify extend (ae stepping) L=%u e=%lu g=%lu",
                              (unsigned)L, (unsigned long)e, (unsigned long)g);
                 }
             } else {
