@@ -172,24 +172,47 @@ static void sl_net_apply_factory_mac(void)
 #if IS_SELF_DHCP_SERVER
 /// Defined below (line ~399); needed early by sl_net_fw_dhcps_compat_check().
 extern struct netif client_netif;
-/// Set when the running NWP firmware predates host-side DHCP server support
-/// (< 2.16.5): the AP then uses the firmware DHCP server instead of lwip dhcps.
+/// Set when the running NWP firmware cannot serve AP clients' DHCP from the
+/// host (see sl_net_fw_needs_nwp_dhcps()): the AP then uses the firmware DHCP
+/// server instead of lwip dhcps.
 static bool sl_net_fw_dhcps_fallback = false;
 /// Set via sl_net_netif_skip_fw_dhcps_compat_check(): STA-only boots (fast
 /// wakeup path, no AP) skip the check. The AP init still checks — it needs
 /// the fallback, so the skip only defers, never disables.
 static bool sl_net_fw_dhcps_check_skip = false;
 
+/// @brief Does this NWP firmware need its own (internal) DHCP server for AP
+///        clients, i.e. can it not serve their DHCP from the host in
+///        dual-stack mode? Two firmware lines qualify:
+///        - older than 2.16.5: host-side DHCP never worked there.
+///        - 2.17.6 (vendor build 2.17.6.0.0.83, WiseConnect build 1428): once
+///          the STA is associated, DHCP packets from AP stations are no longer
+///          forwarded to the host as raw frames; 2.17.5 is fine. Reported to
+///          the vendor. Matched on major.minor.patch so an interim rebuild of
+///          the same line also gets the fallback — drop the clause once a
+///          fixed release is confirmed.
+///        The patch number lives in security_version (the SDK swaps the field
+///        names, see wifi_get_running_version).
+static bool sl_net_fw_needs_nwp_dhcps(const sl_wifi_firmware_version_t *fw)
+{
+    bool older_than_2_16_5 = !(fw->major > 2 || (fw->major == 2 && (fw->minor > 16 || (fw->minor == 16 && fw->security_version >= 5))));
+    bool is_2_17_6 = (fw->major == 2 && fw->minor == 17 && fw->security_version == 6);
+
+    return older_than_2_16_5 || is_2_17_6;
+}
+
 /// @brief One-shot firmware compatibility check for the host DHCP server.
-///        Runs at whichever of AP/STA initializes first. WiFi firmware older
-///        than 2.16.5 cannot serve DHCP from the host (lwip dhcps) — AP
-///        clients would connect but never obtain an IP. Reboot the NWP with
+///        Runs at whichever of AP/STA initializes first. Firmware that cannot
+///        serve DHCP from the host (sl_net_fw_needs_nwp_dhcps()) would leave AP
+///        clients connected but without an IP, so reboot the NWP with
 ///        SL_SI91X_TCP_IP_FEAT_DHCPV4_SERVER added, i.e. fall back to the
 ///        firmware DHCP server like an IS_SELF_DHCP_SERVER==0 build.
 /// @param interface Interface currently being initialized
 /// @return SL_STATUS_OK when usable (fallback applied or not needed)
 static sl_status_t sl_net_fw_dhcps_compat_check(sl_net_interface_t interface)
 {
+    // One-shot per boot: whichever of AP/STA initializes first decides (the
+    // STA-only fast-wakeup path defers it to AP init via the skip flag).
     static bool checked = false;
     sl_wifi_firmware_version_t fw = { 0 };
     sl_status_t status;
@@ -202,26 +225,33 @@ static sl_status_t sl_net_fw_dhcps_compat_check(sl_net_interface_t interface)
         LOG_DRV_WARN("FW version unavailable (0x%lX), keep host DHCP server\r\n", status);
         return SL_STATUS_OK;
     }
-    /* "2.16.5" — the patch number lives in security_version (SDK swaps the
-     * field names, see wifi_get_running_version). */
-    if (fw.major > 2 || (fw.major == 2 && (fw.minor > 16 || (fw.minor == 16 && fw.security_version >= 5)))) {
+    if (!sl_net_fw_needs_nwp_dhcps(&fw)) {
         return SL_STATUS_OK;
     }
 
-    LOG_DRV_WARN("Wi-Fi FW %d.%d.%d < 2.16.5, fall back to firmware DHCP server\r\n",
+    LOG_DRV_WARN("Wi-Fi FW %d.%d.%d cannot serve AP clients' DHCP from the host, fall back to firmware DHCP server\r\n",
                  fw.major, fw.minor, fw.security_version);
-    /* Check deferred to AP init while the STA already brought the device up
-     * (fast-wakeup skip): a bare sl_net_deinit(interface) is not effective
-     * here — sl_wifi_deinit() resets the whole NWP including the live STA
-     * association, and the lwIP client netif would stay registered on a dead
-     * link. Tear the client netif down cleanly first (disconnect, device
-     * deinit, netif remove — same sequence as the recovery thread in
-     * sl_net_thread), reboot the NWP with the server bit, then restore the
-     * STA to its previous state (one-shot check → no recursion). */
+    /* This runs from sl_net_ap_netif_init() / sl_net_client_netif_init(), i.e.
+     * after sl_net_init() returned, so `interface` is flagged initialized and
+     * sl_net_deinit() is a real device deinit. Do NOT swap it for a bare
+     * sl_wifi_deinit(): that tears the driver down but leaves the SDK's
+     * initialized flag set, and the re-init below then fails with
+     * SL_STATUS_ALREADY_INITIALIZED (AP init dead until the next attempt). */
     bool sta_registered = (netif_get_by_index(client_netif.num + 1) == &client_netif);
     netif_state_t sta_state = sl_net_client_netif_state();
-    if (sta_registered) sl_net_client_netif_deinit();
-    else sl_net_deinit(interface);
+    if (sta_registered) {
+        /* Check deferred to AP init while the STA already brought the device
+         * up (fast-wakeup skip): just deinit'ing the device would reset the
+         * whole NWP including the live STA association, and the lwIP client
+         * netif would stay registered on a dead link. Tear the client netif
+         * down cleanly first (disconnect, device deinit, netif remove — same
+         * sequence as the recovery thread in sl_net_thread), reboot the NWP
+         * with the server bit, then restore the STA to its previous state
+         * (one-shot → no recursion). */
+        sl_net_client_netif_deinit();
+    } else {
+        sl_net_deinit(interface);
+    }
 
     device_configuration.boot_config.tcp_ip_feature_bit_map |= SL_SI91X_TCP_IP_FEAT_DHCPV4_SERVER;
     sl_net_fw_dhcps_fallback = true;
@@ -251,9 +281,9 @@ static sl_status_t sl_net_fw_dhcps_compat_check(sl_net_interface_t interface)
 }
 #endif
 
-/// @brief Skip the fw < 2.16.5 DHCP-server compatibility check for STA-only
+/// @brief Skip the DHCP-server compatibility check for STA-only
 ///        boots. Call before any netif init on fast-wakeup paths that never
-///        start the AP: saves the version query (and on old firmware the NWP
+///        start the AP: saves the version query (and on affected firmware the NWP
 ///        deinit/re-init cycle). The check still runs before the AP is
 ///        initialized, so skipping cannot reintroduce the no-IP problem.
 ///        No-op in non-self-DHCP-server builds.
@@ -2050,7 +2080,7 @@ sl_status_t sl_net_wifi_ap_up(sl_net_interface_t interface, sl_net_profile_id_t 
 
 #if IS_TCP_IP_DUAL_MODE
     /* Firmware-side AP IP configuration whenever the host lwip dhcps is not
-     * in charge: IS_SELF_DHCP_SERVER==0 builds, or the fw < 2.16.5 fallback
+     * in charge: IS_SELF_DHCP_SERVER==0 builds, or the firmware-DHCP fallback
      * flagged by sl_net_fw_dhcps_compat_check(). The firmware then also runs
      * its own DHCP server for AP clients. */
     if ((IS_SELF_DHCP_SERVER == 0)
@@ -2097,7 +2127,7 @@ sl_status_t sl_net_wifi_ap_up(sl_net_interface_t interface, sl_net_profile_id_t 
                                     &gateway);
     LOG_DRV_DEBUG(NETIF_NAME_STR_FMT " ip: %s\r\n", NETIF_NAME_PARAMETER(&ap_netif), ip4addr_ntoa((const ip4_addr_t *)&ap_netif.ip_addr));
 #if IS_SELF_DHCP_SERVER
-    /* fw < 2.16.5 fallback: the firmware DHCP server owns the leases; don't
+    /* Firmware-DHCP fallback: the firmware DHCP server owns the leases; don't
      * run a second (host) DHCP server on the same interface. */
     if (err == ERR_OK && !sl_net_fw_dhcps_fallback) dhcps_start(&ap_netif);
 #endif
