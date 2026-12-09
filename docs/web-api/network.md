@@ -14,6 +14,7 @@ title: Network Management Guide
 Base path: /api/v1/system/network
 
 ┌─ /status                  GET     lightweight comm overview (status bar)
+├─ /reconnect/cancel        POST    cancel auto-reconnect for one type
 │
 ├─ /wifi/
 │   ├── sta                 GET     WiFi client status + network list
@@ -121,6 +122,14 @@ switch (current_comm_type) {
         break;
 }
 ```
+
+### POST /network/reconnect/cancel
+
+**Purpose**: stop background auto-reconnect / boot-retry for one uplink type (until the next real link-down or a user connect). Required before `comm/switch` while a reconnect worker is armed.
+
+**Request**: `{ "type": "wifi" | "halow" | "cellular" | "poe" }`
+
+**Response data**: `{ success: true, type, auto_reconnecting: false }`
 
 ---
 
@@ -365,15 +374,21 @@ Hotspot address example (AP mode):
 
 ### POST /network/comm/switch
 
-**Purpose**: switch the communication type.
+**Purpose**: switch the communication type (updates `selected_type` for the UI and attempts to connect).
 
 **Request**:
 ```json
 {
   "type": "cellular",
-  "timeout_ms": 30000
+  "timeout_ms": 20000
 }
 ```
+
+Notes:
+- Suggested `timeout_ms`: ~20s for WiFi (includes scan), ~25s for HaLow (must stay under the frontend axios 30s default), shorter for cellular/PoE.
+- WiFi/HaLow switch scans before connect; a full-channel scan may briefly tear down softAP (hardware limitation).
+- **`preferred_type` is pinned only after a successful connection.** Failed/timeout switches update `selected_type` only and leave the previous auto/manual preference unchanged.
+- The timeout path may still return `success: true` (type selected for configuration) without changing `preferred_type`.
 
 **Response**:
 ```json
@@ -397,10 +412,12 @@ async function switchCommType(targetType) {
     // 2. show loading
     showLoading("Switching...");
 
-    // 3. call the API
+    // 3. call the API (WiFi ~20s, HaLow ~25s — both under axios 30s)
+    const timeout_ms = targetType === 'halow' ? 25000
+                     : targetType === 'wifi'  ? 20000 : 3000;
     const result = await fetch('/api/v1/system/network/comm/switch', {
         method: 'POST',
-        body: JSON.stringify({ type: targetType })
+        body: JSON.stringify({ type: targetType, timeout_ms })
     });
 
     // 4. handle the result
@@ -419,6 +436,11 @@ async function switchCommType(targetType) {
 ---
 
 ### GET/POST /network/comm/prefer
+
+**Purpose**: set auto vs manual communication preference independently of whether a switch connected.
+
+- `preferred_type: "none"` → auto (priority selection)
+- `preferred_type: "wifi"|"halow"|"cellular"|"poe"` → pin that type
 
 **GET response**:
 ```json

@@ -12,6 +12,7 @@ title: 网络管理详解
 基础路径: /api/v1/system/network
 
 ┌─ /status                  GET     通讯概览（状态栏用，轻量）
+├─ /reconnect/cancel        POST    取消某一类型的自动重连
 │
 ├─ /wifi/
 │   ├── sta                 GET     WiFi客户端状态 + 网络列表
@@ -119,6 +120,14 @@ switch (current_comm_type) {
         break;
 }
 ```
+
+### POST /network/reconnect/cancel
+
+**用途**: 停止某一上行类型的后台自动重连 / 启动重试(直到下一次真实断链或用户主动连接)。自动重连进行中时须先取消再调用 `comm/switch`。
+
+**请求**: `{ "type": "wifi" | "halow" | "cellular" | "poe" }`
+
+**响应 data**: `{ success: true, type, auto_reconnecting: false }`
 
 ---
 
@@ -363,15 +372,21 @@ switch (current_comm_type) {
 
 ### POST /network/comm/switch
 
-**用途**: 切换通讯类型
+**用途**: 切换通讯类型（更新 `selected_type` 供 UI 展示，并尝试连接）
 
 **请求**:
 ```json
 {
   "type": "cellular",
-  "timeout_ms": 30000
+  "timeout_ms": 20000
 }
 ```
+
+说明：
+- 建议 `timeout_ms`：WiFi 约 20s（含扫描），HaLow 约 25s（须低于前端 axios 默认 30s），蜂窝/PoE 可更短。
+- WiFi/HaLow 切换前会先扫描再连接；全信道扫描期间 softAP 可能短暂中断（硬件限制）。
+- **仅连接成功**时才会把 `preferred_type` 固定为该类型（进入“指定”）。连接失败/超时只更新 `selected_type`，不改变原先的自动/指定偏好。
+- 超时路径仍可能返回 `success: true`（类型已选中供配置），此时 `preferred_type` 不变。
 
 **响应**:
 ```json
@@ -395,10 +410,12 @@ async function switchCommType(targetType) {
     // 2. 显示加载中
     showLoading("正在切换...");
     
-    // 3. 调用API
+    // 3. 调用API（WiFi ~20s，HaLow ~25s，均低于 axios 30s）
+    const timeout_ms = targetType === 'halow' ? 25000
+                     : targetType === 'wifi'  ? 20000 : 3000;
     const result = await fetch('/api/v1/system/network/comm/switch', {
         method: 'POST',
-        body: JSON.stringify({ type: targetType })
+        body: JSON.stringify({ type: targetType, timeout_ms })
     });
     
     // 4. 处理结果
@@ -417,6 +434,11 @@ async function switchCommType(targetType) {
 ---
 
 ### GET/POST /network/comm/prefer
+
+**用途**: 单独配置通讯选择方式（自动 / 指定），不依赖切换是否连上。
+
+- `preferred_type: "none"` → 自动（按优先级选网）
+- `preferred_type: "wifi"|"halow"|"cellular"|"poe"` → 指定该类型
 
 **GET 响应**:
 ```json

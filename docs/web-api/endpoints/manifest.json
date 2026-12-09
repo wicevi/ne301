@@ -1,6 +1,6 @@
 {
   "base_path": "/api/v1",
-  "total_endpoints": 187,
+  "total_endpoints": 189,
   "modules": {
     "ai_management": {
       "source": "Custom/Services/Web/api/api_ai_management_module.c",
@@ -112,7 +112,7 @@
     },
     "device": {
       "source": "Custom/Services/Web/api/api_device_module.c",
-      "source_sha256": "6e8a1786e3ccf3d4",
+      "source_sha256": "1a59f848ba1252dd",
       "routes": [
         {
           "method": "GET",
@@ -280,6 +280,12 @@
           "method": "POST",
           "path": "/api/v1/system/restart",
           "handler": "system_restart_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/sleep",
+          "handler": "system_sleep_handler",
           "require_auth": true
         },
         {
@@ -658,12 +664,18 @@
     },
     "network": {
       "source": "Custom/Services/Web/api/api_network_module.c",
-      "source_sha256": "29d9fd958a8dec68",
+      "source_sha256": "332a6442fa6dad5a",
       "routes": [
         {
           "method": "GET",
           "path": "/api/v1/system/network/status",
           "handler": "network_status_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/network/reconnect/cancel",
+          "handler": "network_reconnect_cancel_handler",
           "require_auth": true
         },
         {
@@ -1144,7 +1156,7 @@
     },
     "work_mode": {
       "source": "Custom/Services/Web/api/api_work_mode_module.c",
-      "source_sha256": "cc32dd4ce5f81d3d",
+      "source_sha256": "2eabe09993b8769b",
       "routes": [
         {
           "method": "GET",

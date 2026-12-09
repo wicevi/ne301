@@ -10,7 +10,7 @@ Device info, time, logs and maintenance
 
 Source: [`Custom/Services/Web/api/api_device_module.c`](https://github.com/camthink-ai/ne301/blob/main/Custom/Services/Web/api/api_device_module.c)
 
-**33** endpoints. The ✅ marker in the Auth column means the request must carry [credentials](../authentication.md).
+**34** endpoints. The ✅ marker in the Auth column means the request must carry [credentials](../authentication.md).
 
 | Method | Path | Auth | Handler |
 |--------|------|:----:|---------|
@@ -42,6 +42,7 @@ Source: [`Custom/Services/Web/api/api_device_module.c`](https://github.com/camth
 | `GET` | `/api/v1/system/logs` | ✅ | `system_logs_handler` |
 | `GET` | `/api/v1/system/logs/export` | ✅ | `system_logs_export_handler` |
 | `POST` | `/api/v1/system/restart` | ✅ | `system_restart_handler` |
+| `POST` | `/api/v1/system/sleep` | ✅ | `system_sleep_handler` |
 | `POST` | `/api/v1/system/factory-reset` | ✅ | `system_factory_reset_handler` |
 | `GET` | `/api/v1/device/config/export` | ✅ | `device_config_export_handler` |
 | `POST` | `/api/v1/device/config/import` | ✅ | `device_config_import_handler` |
