@@ -1041,11 +1041,15 @@ static uint32_t calculate_next_scheduled_interval_trigger(
 static void interval_capture_window(const timer_trigger_config_t *tc,
                                     uint32_t *start_sec, uint32_t *end_sec)
 {
+    /* Both interval modes share one lattice; floor to whole minutes so
+     * nodes land on :00 (HH:MM UI / web parse; clears legacy stamp-seconds).
+     * Normal-mode midnight is stored as 86400 (0 remains "unstamped"). */
     if (tc->interval_mode == AICAM_TIMER_INTERVAL_MODE_SCHEDULED) {
-        *start_sec = tc->start_time;
-        *end_sec = tc->end_time;
+        *start_sec = tc->start_time - (tc->start_time % 60u);
+        *end_sec = tc->end_time - (tc->end_time % 60u);
     } else {
-        *start_sec = tc->anchor_time;
+        uint32_t a = tc->anchor_time % 86400u;
+        *start_sec = a - (a % 60u);
         *end_sec = *start_sec;
     }
 }
@@ -1232,13 +1236,18 @@ static uint32_t s_timer_reg_step_gen = 0;
                  timer_config->anchor_time == 0 && rtc_get_timeStamp() > 0) {
                  /* First enable and no web anchor supplied: stamp "now" as the
                   * daily grid anchor (seconds-of-day — no date component; the
-                  * lattice restarts at this time every day). Never stamp while
-                  * the RTC is invalid — a garbage anchor would poison the grid;
-                  * the fallback in wake_scheduler keeps now+interval until a
-                  * later apply/save stamps a real one. */
+                  * lattice restarts at this time every day). Floor to the
+                  * minute (UI is HH:MM) so nodes land on :00, not the stamp
+                  * second. Never stamp while the RTC is invalid — a garbage
+                  * anchor would poison the grid; the fallback in
+                  * wake_scheduler keeps now+interval until a later apply/save
+                  * stamps a real one. */
                  RTC_TIME_S stamp = rtc_get_time();
+                 /* 0 means "unstamped"; encode midnight as 86400 so an
+                  * auto-stamp (or web "00:00") is not re-stamped next apply. */
+                 uint32_t sod = stamp.hour * 3600u + stamp.minute * 60u;
                  controller->work_config.timer_trigger.anchor_time =
-                     stamp.hour * 3600 + stamp.minute * 60 + stamp.second;
+                     (sod == 0u) ? 86400u : sod;
                  /* save (not raw json_config_set) — it refreshes
                   * video_stream_mode from NVS first, because the RTMP/RTSP
                   * keys are written straight to NVS elsewhere and a full
@@ -2205,7 +2214,7 @@ static aicam_result_t configure_pir_sensor(system_controller_t *controller)
     ms_bridging_pir_cfg_t pir_cfg = {0};
     pir_cfg.sensitivity_level = controller->work_config.pir_trigger.sensitivity_level;
     if (pir_cfg.sensitivity_level == 0) {
-        pir_cfg.sensitivity_level = 30;  // Default if not configured (web enforces 10-255, 0 only from degenerate configs)
+        pir_cfg.sensitivity_level = 77;  // Outdoor anti-jam factory default (web enforces 10-255; 0 only from degenerate configs)
     }
     // ignore_time_s == 0 (0.5s) and pulse_count == 0 (1 pulse, web stores value-1)
     // are legal register values selectable from the web UI - no override here.
@@ -4731,11 +4740,11 @@ static int pir_cfg_cmd(int argc, char **argv)
 {
     if (argc < 2) {
         LOG_SVC_INFO("Usage: pir_cfg [sensitivity] [ignore_time] [pulse_count] [window_time]");
-        LOG_SVC_INFO("  sensitivity:  Sensitivity level (recommended >30, default: 30)");
+        LOG_SVC_INFO("  sensitivity:  Sensitivity level (recommended >30, default: 77 = outdoor 40%%)");
         LOG_SVC_INFO("  ignore_time:  Ignore time after interrupt (0-15, default: 7 = 4s)");
-        LOG_SVC_INFO("  pulse_count:  Pulse count (1-4, default: 1)");
-        LOG_SVC_INFO("  window_time:  Window time (0-3, default: 0 = 2s)");
-        LOG_SVC_INFO("Example: pir_cfg 30 7 1 0");
+        LOG_SVC_INFO("  pulse_count:  Pulse count register 0-3 (actual pulses = value+1; default: 1 = 2 pulses)");
+        LOG_SVC_INFO("  window_time:  Window time (0-3, default: 1 = 4s)");
+        LOG_SVC_INFO("Example: pir_cfg 77 7 1 1");
         return 0;
     }
     
@@ -4755,10 +4764,11 @@ static int pir_cfg_cmd(int argc, char **argv)
         pir_cfg.window_time_s = (uint8_t)atoi(argv[4]);
     }
     
-    // Set default values if not provided
-    if (pir_cfg.sensitivity_level == 0) pir_cfg.sensitivity_level = 30;
+    // Set default values if not provided (室外抗干扰 / first web preset)
+    if (pir_cfg.sensitivity_level == 0) pir_cfg.sensitivity_level = 77;
     if (pir_cfg.ignore_time_s == 0 && argc < 3) pir_cfg.ignore_time_s = 7;
     if (pir_cfg.pulse_count == 0 && argc < 4) pir_cfg.pulse_count = 1;
+    if (pir_cfg.window_time_s == 0 && argc < 5) pir_cfg.window_time_s = 1;
     
     pir_cfg.motion_enable = 1;
     pir_cfg.interrupt_src = 0;

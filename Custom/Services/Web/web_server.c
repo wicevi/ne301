@@ -703,15 +703,48 @@ static void uvc_strm_poll(struct mg_connection *c)
 
  }
  
+/**
+ * Frontend status polls must not keep the low-power 90 s web-idle sleep
+ * timer alive. Only interactive traffic (config writes, connect/scan, page
+ * assets that are not listed here, uploads) should reset last_request_time.
+ */
+static aicam_bool_t web_uri_is_idle_exempt(const char *method, const char *uri)
+{
+    if (!method || !uri) {
+        return AICAM_FALSE;
+    }
+    /* CORS preflight is not user activity. */
+    if (strcmp(method, "OPTIONS") == 0) {
+        return AICAM_TRUE;
+    }
+    /* Polls are GET-only today; POST/PUT always count as activity. */
+    if (strcmp(method, "GET") != 0) {
+        return AICAM_FALSE;
+    }
+
+    /* Only paths the web UI actually polls on a timer. */
+    static const char *const exempt[] = {
+        "/api/v1/system/network/status",          /* communication page 5s */
+        "/api/v1/system/network/wifi/sta",        /* wifi auto-reconnect 5s */
+        "/api/v1/system/network/halow/sta",       /* halow auto-reconnect 5s */
+        "/api/v1/system/network/cellular/status", /* cellular auto-reconnect 5s */
+        "/api/v1/system/network/poe/status",      /* poe auto-reconnect 5s */
+        "/api/v1/device/day-night/status",        /* light-sensor readout 2s */
+    };
+    for (size_t i = 0; i < sizeof(exempt) / sizeof(exempt[0]); i++) {
+        if (strcmp(uri, exempt[i]) == 0) {
+            return AICAM_TRUE;
+        }
+    }
+    return AICAM_FALSE;
+}
+
 static aicam_result_t web_server_handle_request(struct mg_connection *c, struct mg_http_message *hm)
 {
     /* Update statistics */
     g_web_server.stats.total_requests++;
     g_web_server.stats.bytes_received += hm->message.len;
-    
-    /* Reset AP sleep timer on each request */
-    web_server_ap_sleep_timer_reset();
- 
+
      /* Create handler context */
      http_handler_context_t ctx = {0};
      ctx.conn = c;
@@ -726,6 +759,11 @@ static aicam_result_t web_server_handle_request(struct mg_connection *c, struct 
         api_response_error(&ctx, API_ERROR_INVALID_REQUEST, "Failed to parse request");
         http_send_response(&ctx);   /* send the error, don't leave the client hanging until timeout */
         return result;
+    }
+
+    /* Idle-exempt GETs (status polls) skip the 90 s / AP sleep activity stamp. */
+    if (!web_uri_is_idle_exempt(ctx.request.method, ctx.request.uri)) {
+        web_server_ap_sleep_timer_reset();
     }
 
     /* Handle CORS preflight OPTIONS request */

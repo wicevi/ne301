@@ -3031,9 +3031,12 @@ aicam_result_t network_comm_switch_handler(http_handler_context_t *ctx) {
                                   "Auto-reconnect in progress; cancel it before switching type");
     }
     
-    // Perform synchronous switch (HaLow: scan for saved SSID before attempting UP)
+    /* WiFi/HaLow: scan first so we do not blind-join a stale BSSID (0x10003). */
     communication_switch_result_t switch_result = {0};
     aicam_bool_t scan_before_connect = AICAM_FALSE;
+    if (target_type == COMM_TYPE_WIFI) {
+        scan_before_connect = AICAM_TRUE;
+    }
 #if NETIF_WIFI_HALOW_IS_ENABLE
     if (target_type == COMM_TYPE_HALOW) {
         scan_before_connect = AICAM_TRUE;

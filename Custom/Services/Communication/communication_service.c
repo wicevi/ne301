@@ -4304,8 +4304,11 @@ aicam_result_t communication_switch_type(communication_type_t type,
     
     uint32_t start_time = rtc_get_uptime_ms();
     
-    // Perform the switch (HaLow: scan for saved SSID before attempting UP)
+    /* WiFi/HaLow: scan first — blind joins after leaving another type hit 0x10003. */
     aicam_bool_t scan_before_connect = AICAM_FALSE;
+    if (type == COMM_TYPE_WIFI) {
+        scan_before_connect = AICAM_TRUE;
+    }
 #if NETIF_WIFI_HALOW_IS_ENABLE
     if (type == COMM_TYPE_HALOW) {
         scan_before_connect = AICAM_TRUE;
@@ -4377,13 +4380,16 @@ aicam_result_t communication_switch_type_sync(communication_type_t type,
         return AICAM_ERROR_BUSY;
     }
     
-    // Always update selected_type first (for UI display)
+    // Always update selected_type first (for UI display). Do NOT pin preferred
+    // here — a failed/timeout switch must leave auto/manual preference unchanged
+    // so low-power wake does not get stuck on an unreachable type.
     g_communication_service.selected_type = type;
     LOG_SVC_INFO("Selected type updated to: %s", communication_type_to_string(type));
     
     // If already using this type and connected, just return success
     if (g_communication_service.active_type == type && 
         communication_is_type_connected(type)) {
+        (void)communication_set_preferred_type(type);
         result->success = AICAM_TRUE;
         result->switch_time_ms = rtc_get_uptime_ms() - start_time;
         LOG_SVC_INFO("Already connected to %s", communication_type_to_string(type));
@@ -4533,9 +4539,10 @@ aicam_result_t communication_switch_type_sync(communication_type_t type,
             // Update device communication type
             device_service_update_communication_type();
 
-            //update preferred type
-            communication_set_preferred_type(type);
-            
+            /* Pin preferred only after a real connection — failed switches keep
+             * the previous auto/manual setting (see selected_type update above). */
+            (void)communication_set_preferred_type(type);
+
             LOG_SVC_INFO("Successfully switched to %s in %u ms",
                         communication_type_to_string(type), result->switch_time_ms);
             return AICAM_OK;

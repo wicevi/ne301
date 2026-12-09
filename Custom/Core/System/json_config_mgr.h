@@ -104,9 +104,10 @@ typedef enum {
                                                 // (anchor 11:00 with a 5h interval -> 11:00 16:00 21:00
                                                 // 02:00 07:00, all one window); a new window opens at
                                                 // the NEXT anchor instant, never at midnight. 0 = not
-                                                // yet stamped (apply stamps
-                                                // it with the current time-of-day). Identical math to
-                                                // scheduled mode with a full-day window.
+                                                // yet stamped (apply stamps it with the current
+                                                // time-of-day); midnight is stored as 86400 so it is
+                                                // not mistaken for unset. Identical math to scheduled
+                                                // mode with a full-day window.
  } timer_trigger_config_t;
 
  typedef struct {

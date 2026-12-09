@@ -846,7 +846,9 @@ static void parse_work_mode(cJSON *json, work_mode_config_t *cfg)
         /* Daily-interval lattice (seconds since midnight). Out-of-domain
          * values are ignored so a hand-edited file cannot poison the grid;
          * anchor_time 0 is the "not yet stamped" sentinel and round-trips
-         * as-is (apply re-stamps it with the current time-of-day). */
+         * as-is (apply re-stamps it with the current time-of-day). Midnight
+         * is encoded as 86400 (distinct from unset), so the anchor bound
+         * is inclusive; start/end stay in [0, 86400). */
         uint32_t interval_mode = cfg->timer_trigger.interval_mode;
         json_get_uint32(timer, "interval_mode", &interval_mode);
         if (interval_mode <= AICAM_TIMER_INTERVAL_MODE_SCHEDULED)
@@ -862,7 +864,7 @@ static void parse_work_mode(cJSON *json, work_mode_config_t *cfg)
         if (tod < 86400u) cfg->timer_trigger.end_time = tod;
         tod = cfg->timer_trigger.anchor_time;
         json_get_uint32(timer, "anchor_time", &tod);
-        if (tod < 86400u) cfg->timer_trigger.anchor_time = tod;
+        if (tod <= 86400u) cfg->timer_trigger.anchor_time = tod;
     }
 
     cJSON *io_triggers = cJSON_GetObjectItem(json, "io_trigger");

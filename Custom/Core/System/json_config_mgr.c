@@ -117,10 +117,13 @@
             .pin_number = 2,
             .trigger_type = AICAM_TRIGGER_TYPE_RISING,
             .device_type = AICAM_PIR_DEVICE_PIR,
-            .sensitivity_level = 30,    // Default sensitivity level
-            .ignore_time_s = 7,         // Default ignore time (4 seconds)
-            .pulse_count = 1,            // Default pulse count (2 pulses)
-            .window_time_s = 0,          // Default window time (2 seconds)
+            /* Factory default = first web preset (室外抗干扰):
+             * SENS=77 (40%), 2 pulses, window=4s, ignore=4s.
+             * pulse_count is chip register (actual_pulses - 1). */
+            .sensitivity_level = 77,
+            .ignore_time_s = 7,          // 0.5 + 0.5*7 = 4.0s
+            .pulse_count = 1,            // register 1 → 2 pulses
+            .window_time_s = 1,          // 2 + 2*1 = 4s
             .disable_in_preview = AICAM_FALSE // Default: keep PIR capture active during preview
         },
         .remote_trigger = {
@@ -180,7 +183,7 @@
              .isp_ema_alpha_num = 1,
              .isp_ema_alpha_den = 4,
 #endif
-             .ir_brightness = 50
+             .ir_brightness = 100
          }
      },
 

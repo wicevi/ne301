@@ -679,108 +679,97 @@ static void qs_snapshot_thread(void *argument)
     }
 #endif
 
-    /* capture pipe1 buffer (+ pipe2 buffer if AI) */
+    /* Grab pipe1 (+ pipe2 if AI) back-to-back. Any work between the two GETs
+     * (esp. NVS AE-seed writes below) lets the sensor keep streaming so
+     * pipe2's latest READY races ahead of the held pipe1 frame_id — the
+     * classic "pipe2 frame_id != s_frame_id: 18 != 7" warning. */
     camera_buffer_with_frame_id_t pipe1 = {0};
     int fb_ret = device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID, (uint8_t *)&pipe1, 0);
-    if (fb_ret == AICAM_OK && pipe1.buffer && pipe1.size > 0) {
-        s_main_fb = pipe1.buffer;
-        s_main_fb_size = (size_t)pipe1.size;
-        s_frame_id = pipe1.frame_id;
-        (void)osEventFlagsSet(s_evt, QS_FLAG_FRAME_READY);
-        QT_TRACE("[QS] ", "pipe1 frame %lu size %lu",
-                 (unsigned long)s_frame_id,
-                 (unsigned long)s_main_fb_size);
-        qt_prof_step(&prof, "[QS] snap:pipe1 ");
-#if QS_AE_VERIFY_ENABLE
-#if QS_AE_SEED_LEARN
-        /* Persist the AE seed when the convergence gate passed (exit=1,
-         * in-band) OR when the scene hit its physical ceiling (exit=2,
-         * clamped-accept) — DAY only: NIGHT converged values sit at the IR
-         * ceiling and would poison the next DAY wake with a 10+ frame
-         * dark→bright climb (cross-mode seed pollution).
-         * In permanently dark scenes the gate always exits=2 (sensor at
-         * ceiling, gain stable) — without seed saving there, every wake
-         * cold-started from the profile's static minimum in a dead loop.
-         * exit=3 (timeout) still does NOT save: the AE was still moving,
-         * the state is not representative. */
-        if ((verify_exit == 1 || verify_exit == 2) &&
-            eff_mode != QS_IMAGE_ISP_MODE_NIGHT) {
-            camera_ae_state_record_t rec = {0};
-            rec.magic = CAMERA_AE_STATE_MAGIC;
-            rec.exposure_us = seed_e;
-            rec.gain_mdb = seed_g;
-            if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
-                                  &rec, sizeof(rec)) != (int)sizeof(rec)) {
-                QT_TRACE("[QS] ", "ae save fail");
-            } else {
-                QT_TRACE("[QS] ", "ae saved e=%lu g=%lu",
-                         (unsigned long)rec.exposure_us,
-                         (unsigned long)rec.gain_mdb);
-            }
-        } else if (verify_exit == 3 &&
-                   eff_mode != QS_IMAGE_ISP_MODE_NIGHT &&
-                   vfy_luma > (uint8_t)(vfy_tgt + 2U * QS_VERIFY_TOL)) {
-            /* Bright-side timeout: the restored seed was too dark for this
-             * scene and the AE could not descend in time. Keeping that seed
-             * makes every following wake replay the same blown-out prefix
-             * (field: a unit stayed white on every wake after the first
-             * one). Demote the seed to the bright-friendly low start: the
-             * next wake can only need the fast up-climb (darker scene) or a
-             * small down-step, so the loop ends within one extra wake. */
-            camera_ae_state_record_t rec = {0};
-            uint32_t low_e = EXPOSURE_MIN;
-            uint32_t cap_now = camera_exposure_cap_get();
-            if (cap_now < low_e) low_e = cap_now;
-            rec.magic = CAMERA_AE_STATE_MAGIC;
-            rec.exposure_us = low_e;
-            rec.gain_mdb = 0;
-            if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
-                                  &rec, sizeof(rec)) != (int)sizeof(rec)) {
-                QT_TRACE("[QS] ", "ae demote fail");
-            } else {
-                QT_TRACE("[QS] ", "ae seed demoted (bright timeout) L=%u e=%lu",
-                         (unsigned)vfy_luma, (unsigned long)low_e);
-            }
-        } else {
-            QT_TRACE("[QS] ", "ae seed kept (verify exit=%d)", verify_exit);
-        }
-#else
-        /* fixed-seed mode: never persist; every wake restarts from the
-         * factory constants for deterministic behavior across scenes */
-        QT_TRACE("[QS] ", "ae seed fixed (verify exit=%d)", verify_exit);
-#endif
-#endif
-    } else {
+    if (fb_ret != AICAM_OK || !pipe1.buffer || pipe1.size == 0) {
         qs_stop_camera_pipes(need_ai);
         QT_TRACE("[QS] ", "pipe1 get fail %d", fb_ret);
         (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
         osThreadExit();
         return;
     }
-    // printf("[QS]end1, %lu ms\r\n", HAL_GetTick());
+    s_main_fb = pipe1.buffer;
+    s_main_fb_size = (size_t)pipe1.size;
+    s_frame_id = pipe1.frame_id;
+    (void)osEventFlagsSet(s_evt, QS_FLAG_FRAME_READY);
+    QT_TRACE("[QS] ", "pipe1 frame %lu size %lu",
+             (unsigned long)s_frame_id,
+             (unsigned long)s_main_fb_size);
+    qt_prof_step(&prof, "[QS] snap:pipe1 ");
 
     if (need_ai) {
         camera_buffer_with_frame_id_t pipe2 = {0};
         int pipe2_ret = device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE2_BUFFER_WITH_FRAME_ID, (uint8_t *)&pipe2, 0);
-        if (pipe2_ret == AICAM_OK && pipe2.buffer && pipe2.size > 0) {
-            s_ai_fb = pipe2.buffer;
-            s_ai_fb_size = (size_t)pipe2.size;
-            (void)osEventFlagsSet(s_evt, QS_FLAG_AI_FRAME_READY);
-            qt_prof_step(&prof, "[QS] snap:pipe2 ");
-            if (pipe2.frame_id != s_frame_id) {
-                QB_LOGW("pipe2 frame_id != s_frame_id: %lu != %lu",
-                        (unsigned long)pipe2.frame_id,
-                        (unsigned long)s_frame_id);
-            }
-        } else {
+        if (pipe2_ret != AICAM_OK || !pipe2.buffer || pipe2.size == 0) {
             qs_stop_camera_pipes(need_ai);
             QT_TRACE("[QS] ", "pipe2 get fail %d", pipe2_ret);
             (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
             osThreadExit();
             return;
         }
-        // printf("[QS]end2, %lu ms\r\n", HAL_GetTick());
+        s_ai_fb = pipe2.buffer;
+        s_ai_fb_size = (size_t)pipe2.size;
+        (void)osEventFlagsSet(s_evt, QS_FLAG_AI_FRAME_READY);
+        qt_prof_step(&prof, "[QS] snap:pipe2 ");
+        /* ±1 can still happen: pipe1/pipe2 FrameEvents interleave with the
+         * shared VSYNC counter; large gaps should be gone after the reorder. */
+        if (pipe2.frame_id != s_frame_id) {
+            QB_LOGW("pipe2 frame_id != s_frame_id: %lu != %lu",
+                    (unsigned long)pipe2.frame_id,
+                    (unsigned long)s_frame_id);
+        }
     }
+
+#if QS_AE_VERIFY_ENABLE
+#if QS_AE_SEED_LEARN
+    /* Persist AE seed AFTER both pipe buffers are held — NVS can take many
+     * frame times and must not sit between pipe1/pipe2 grabs. */
+    if ((verify_exit == 1 || verify_exit == 2) &&
+        eff_mode != QS_IMAGE_ISP_MODE_NIGHT) {
+        camera_ae_state_record_t rec = {0};
+        rec.magic = CAMERA_AE_STATE_MAGIC;
+        rec.exposure_us = seed_e;
+        rec.gain_mdb = seed_g;
+        if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                              &rec, sizeof(rec)) != (int)sizeof(rec)) {
+            QT_TRACE("[QS] ", "ae save fail");
+        } else {
+            QT_TRACE("[QS] ", "ae saved e=%lu g=%lu",
+                     (unsigned long)rec.exposure_us,
+                     (unsigned long)rec.gain_mdb);
+        }
+    } else if (verify_exit == 3 &&
+               eff_mode != QS_IMAGE_ISP_MODE_NIGHT &&
+               vfy_luma > (uint8_t)(vfy_tgt + 2U * QS_VERIFY_TOL)) {
+        /* Bright-side timeout: demote seed so the next wake does not replay
+         * the same blown-out climb (high E/G from a previous climb would
+         * start already saturated and burn the whole verify budget). */
+        camera_ae_state_record_t rec = {0};
+        uint32_t low_e = EXPOSURE_MIN;
+        uint32_t cap_now = camera_exposure_cap_get();
+        if (cap_now < low_e) low_e = cap_now;
+        rec.magic = CAMERA_AE_STATE_MAGIC;
+        rec.exposure_us = low_e;
+        rec.gain_mdb = 0;
+        if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                              &rec, sizeof(rec)) != (int)sizeof(rec)) {
+            QT_TRACE("[QS] ", "ae demote fail");
+        } else {
+            QT_TRACE("[QS] ", "ae seed demoted (bright timeout) L=%u e=%lu",
+                     (unsigned)vfy_luma, (unsigned long)low_e);
+        }
+    } else {
+        QT_TRACE("[QS] ", "ae seed kept (verify exit=%d)", verify_exit);
+    }
+#else
+    QT_TRACE("[QS] ", "ae seed fixed (verify exit=%d)", verify_exit);
+#endif
+#endif
+
     printf("SNAP: %lu ms\r\n", HAL_GetTick());
 
     /* turn light off after capture — IR boards always (the wake path returns

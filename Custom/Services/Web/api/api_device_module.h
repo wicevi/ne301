@@ -118,6 +118,13 @@ aicam_result_t system_logs_export_handler(http_handler_context_t *ctx);
 aicam_result_t system_restart_handler(http_handler_context_t *ctx);
 
 /**
+ * @brief System sleep handler (low-power only; async via main loop)
+ * @param ctx HTTP request context
+ * @return Operation result
+ */
+aicam_result_t system_sleep_handler(http_handler_context_t *ctx);
+
+/**
  * @brief System factory reset handler
  * @param ctx HTTP request context
  * @return Operation result

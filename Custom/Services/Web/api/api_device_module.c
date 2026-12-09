@@ -32,6 +32,7 @@
 #include "wifi.h"
 #include "netif_manager.h"
 #include "usb_cherry.h"
+#include "system_service.h"
 /* ==================== Helper Functions ==================== */
 
 static uint32_t restart_delay_seconds = 3;
@@ -2163,6 +2164,49 @@ aicam_result_t system_restart_handler(http_handler_context_t *ctx) {
 }
 
 /**
+ * @brief POST /api/v1/system/sleep - Enter sleep immediately (low-power only)
+ * @details Responds first, then arms sleep_pending so the main loop runs
+ *          system_service_execute_pending_sleep() — same path as the MQTT
+ *          sleep command / the low-power 90 s web-idle timeout, without
+ *          waiting for that idle window.
+ */
+aicam_result_t system_sleep_handler(http_handler_context_t *ctx) {
+    if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+
+    if (!web_api_verify_method(ctx, "POST")) {
+        return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST method is allowed");
+    }
+
+    if (system_service_get_current_power_mode() != POWER_MODE_LOW_POWER) {
+        return api_response_error(ctx, API_ERROR_FORBIDDEN,
+                                  "Sleep is only available in low-power mode");
+    }
+
+    cJSON *response_json = cJSON_CreateObject();
+    if (!response_json) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to create response");
+    }
+    cJSON_AddStringToObject(response_json, "status", "sleep_pending");
+
+    char *json_string = cJSON_Print(response_json);
+    if (!json_string) {
+        cJSON_Delete(response_json);
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to serialize response");
+    }
+
+    aicam_result_t api_result = api_response_success(ctx, json_string, "System sleep initiated");
+    cJSON_Delete(response_json);
+
+    LOG_SVC_INFO("System sleep requested via API (low-power quick sleep)");
+    aicam_result_t sleep_ret = system_service_request_sleep(0);
+    if (sleep_ret != AICAM_OK) {
+        LOG_SVC_ERROR("system_service_request_sleep failed: %d", sleep_ret);
+    }
+
+    return api_result;
+}
+
+/**
  * @brief GET /api/v1/device/config/export - Export complete device configuration
  */
 aicam_result_t device_config_export_handler(http_handler_context_t *ctx) {
@@ -3281,6 +3325,13 @@ static const api_route_t device_module_routes[] = {
         .method = "POST",
         .path = API_PATH_PREFIX "/system/restart",
         .handler = system_restart_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    {
+        .method = "POST",
+        .path = API_PATH_PREFIX "/system/sleep",
+        .handler = system_sleep_handler,
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     },

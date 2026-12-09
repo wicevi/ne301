@@ -677,15 +677,16 @@ static aicam_result_t work_mode_triggers_get_handler(http_handler_context_t* ctx
     buffer_free(end_time_str);
 
     // Interval grid anchor (normal interval mode): seconds-of-day "HH:MM"
-    // (minute granularity — the seconds stamped at apply time don't survive
-    // a web round-trip; PUT keeps them when the echoed minute is unchanged).
-    // Rolling window [anchor, anchor+24h) crosses midnight: nodes flow past
-    // 00:00 (anchor 11:00 / 5h -> 11:00 16:00 21:00 02:00 07:00) and a new
-    // window opens at the next anchor instant, never at midnight. 0 = not
-    // stamped yet (the apply path stamps it with the current time-of-day on
-    // first enable) — omitted in that case.
+    // (minute granularity — floored to :00). Rolling window
+    // [anchor, anchor+24h) crosses midnight: nodes flow past 00:00
+    // (anchor 11:00 / 5h -> 11:00 16:00 21:00 02:00 07:00) and a new window
+    // opens at the next anchor instant, never at midnight. 0 = not stamped
+    // yet (the apply path stamps current HH:MM on first enable) — omitted
+    // in that case. Midnight is stored as 86400 so it is not mistaken for
+    // "unstamped".
     if (config.timer_trigger.anchor_time != 0) {
-        char* anchor_str = get_time_node_string(config.timer_trigger.anchor_time);
+        char* anchor_str = get_time_node_string(
+            config.timer_trigger.anchor_time % 86400u);
         cJSON_AddStringToObject(timer_trigger, "anchor", anchor_str);
         buffer_free(anchor_str);
     }
@@ -832,31 +833,34 @@ static void parse_timer_trigger_json(cJSON* timer_trigger, work_mode_config_t* c
         cfg->timer_trigger.interval_mode = AICAM_TIMER_INTERVAL_MODE_NORMAL;
     }
 
-    // start_time: absent = keep stored
+    // start_time / end_time: absent = keep stored; numbers floored to minute
     cJSON* start_time_item = cJSON_GetObjectItem(timer_trigger, "start_time");
     if (start_time_item && cJSON_IsString(start_time_item)) {
         cfg->timer_trigger.start_time = parse_time_node(cJSON_GetStringValue(start_time_item));
     } else if (start_time_item && cJSON_IsNumber(start_time_item)) {
-        cfg->timer_trigger.start_time = (uint32_t)cJSON_GetNumberValue(start_time_item);
+        uint32_t v = (uint32_t)cJSON_GetNumberValue(start_time_item);
+        cfg->timer_trigger.start_time = v - (v % 60u);
     }
 
-    // end_time: absent = keep stored
     cJSON* end_time_item = cJSON_GetObjectItem(timer_trigger, "end_time");
     if (end_time_item && cJSON_IsString(end_time_item)) {
         cfg->timer_trigger.end_time = parse_time_node(cJSON_GetStringValue(end_time_item));
     } else if (end_time_item && cJSON_IsNumber(end_time_item)) {
-        cfg->timer_trigger.end_time = (uint32_t)cJSON_GetNumberValue(end_time_item);
+        uint32_t v = (uint32_t)cJSON_GetNumberValue(end_time_item);
+        cfg->timer_trigger.end_time = v - (v % 60u);
     }
 
-    // anchor: absent = keep stored; same-minute echo keeps the stored value
+    // anchor: absent = keep stored; HH:MM parses to whole minutes (:00).
+    // "00:00" / numeric 0 encode as 86400 so they are distinct from the
+    // "unstamped" sentinel (0).
     cJSON* anchor_item = cJSON_GetObjectItem(timer_trigger, "anchor");
     if (anchor_item && cJSON_IsString(anchor_item)) {
-        uint32_t parsed = parse_time_node(cJSON_GetStringValue(anchor_item));
-        if (parsed / 60u != cfg->timer_trigger.anchor_time / 60u) {
-            cfg->timer_trigger.anchor_time = parsed;
-        }
+        uint32_t v = parse_time_node(cJSON_GetStringValue(anchor_item));
+        cfg->timer_trigger.anchor_time = (v == 0u) ? 86400u : v;
     } else if (anchor_item && cJSON_IsNumber(anchor_item)) {
-        cfg->timer_trigger.anchor_time = (uint32_t)cJSON_GetNumberValue(anchor_item);
+        uint32_t v = (uint32_t)cJSON_GetNumberValue(anchor_item);
+        v = v - (v % 60u);
+        cfg->timer_trigger.anchor_time = (v == 0u) ? 86400u : v;
     }
 }
 
