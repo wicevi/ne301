@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLingui } from '@lingui/react';
-import { useSearchParams } from 'react-router-dom';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
@@ -65,52 +64,19 @@ function InfoTip({ text }: { text: string }) {
 
 export default function CaptureConfig() {
   const { i18n } = useLingui();
-  const [searchParams] = useSearchParams();
   const [sdReady, setSdReady] = useState(false);
-  /* Scroll target for the ?focus=sleep-wake deep link (deviceTool shortcut):
-   * opens the collapsible and scrolls it into view once rendered. */
-  const sleepSectionRef = useRef<HTMLDivElement>(null);
 
   const [cfg, setCfg] = useState<CaptureUploadConfig | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploadSectionOpen, setUploadSectionOpen] = useState(true);
-  const [cameraSectionOpen, setCameraSectionOpen] = useState(true);
   const [aiSectionOpen, setAiSectionOpen] = useState(true);
   /* Label-picker panel (80-class COCO lists would flood the page). */
   const [labelPickerOpen, setLabelPickerOpen] = useState(false);
 
-  /* Power mode: the sleep-wake capture section only applies in low-power
-   * mode; hide it entirely when the device runs full-speed. */
-  const [powerMode, setPowerMode] = useState<string>('low_power');
-
-  /* Deep link ?focus=sleep-wake (deviceTool shortcut): expand the sleep-wake
-   * section and scroll it into view once it is rendered. The page layout
-   * keeps shifting while configs load (skeletons replaced, sections grow),
-   * so a single early scroll lands wrong — retry a few times. */
-  const focusSleepWake = searchParams.get('focus') === 'sleep-wake';
-  useEffect(() => {
-    if (!focusSleepWake || powerMode === 'full_speed') return;
-    setCameraSectionOpen(true);
-    let cancelled = false;
-    const tryScroll = (attempt: number) => {
-      if (cancelled) return;
-      sleepSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      if (attempt < 4) setTimeout(() => tryScroll(attempt + 1), 500);
-    };
-    const first = setTimeout(() => tryScroll(0), 300);
-    return () => { cancelled = true; clearTimeout(first); };
-  }, [focusSleepWake, powerMode]);
-
-  /* ---- hardware capture params (local state, committed on global save) ---- */
-  const [fastSkipFrames, setFastSkipFrames] = useState(0);
-  const [fastResolution, setFastResolution] = useState(0);
-  const [fastJpegQuality, setFastJpegQuality] = useState(85);
+  /* capture_storage_ai lives with upload/storage; sleep-wake camera knobs
+   * (fast_capture_*) moved to the device-tool page. */
   const [captureStorageAi, setCaptureStorageAi] = useState(false);
-  /* Snapshot of the camera params as loaded from the device, so saveAll can
-   * tell whether the wake-time params actually changed. Only those need the
-   * "reboot/next wake" warning; the upload config is hot-reloaded live. */
-  const [initCam, setInitCam] = useState({ fastSkipFrames: 0, fastResolution: 0, fastJpegQuality: 85, captureStorageAi: false });
 
   /* Model class-name list (from /ai/status), for the AI-filter "allowed
    * result labels" chips. Empty when no model is loaded / the model has no
@@ -121,6 +87,11 @@ export default function CaptureConfig() {
    * "上传网络" dropdown. Each item: { type: 'wifi'|'halow'|'cellular'|'poe', display_name } */
   const [commTypes, setCommTypes] = useState<{ type: string; display_name: string }[]>([]);
 
+  /* Upload-network override is only meaningful for low-power wake uploads;
+   * full-speed locks the control to "follow current communication type". */
+  const [powerMode, setPowerMode] = useState<string>('full_speed');
+  const isLowPower = powerMode !== 'full_speed';
+
   const mode: CaptureMode = cfg?.mode ?? 'instant';
   const storage: CaptureStorage = cfg?.storage ?? 'auto';
   const policy: StoragePolicy = cfg?.policy ?? 'wrap';
@@ -130,12 +101,13 @@ export default function CaptureConfig() {
   const load = async () => {
     setLoading(true);
     try {
-      const [res, hwRes, stRes, netRes, aiRes] = await Promise.all([
+      const [res, hwRes, stRes, netRes, aiRes, pmRes] = await Promise.all([
         captureSettings.getUploadConfig(),
         hardwareManagement.getHardwareInfoReq(),
         storageManagement.getStorage(),
         systemSettings.getNetworkStatusReq(),
         deviceTool.getAiStatusReq().catch(() => null),
+        deviceTool.getPowerModeReq().catch(() => null),
       ]);
       const lbl = (aiRes as any)?.data?.model?.labels;
       setModelLabels(Array.isArray(lbl) ? lbl.filter((l: unknown) => typeof l === 'string') : []);
@@ -144,26 +116,10 @@ export default function CaptureConfig() {
       const arr = netRes?.data?.available_comm_types;
       setCommTypes(Array.isArray(arr) ? arr.map((t: any) => ({ type: t.type, display_name: t.display_name })) : []);
       const hw = hwRes.data;
-      const camInit = {
-        fastSkipFrames: typeof hw.fast_capture_skip_frames === 'number' ? hw.fast_capture_skip_frames : 0,
-        fastResolution: typeof hw.fast_capture_resolution === 'number' ? hw.fast_capture_resolution : 0,
-        fastJpegQuality: typeof hw.fast_capture_jpeg_quality === 'number' ? hw.fast_capture_jpeg_quality : 85,
-        captureStorageAi: typeof hw.capture_storage_ai === 'boolean' ? hw.capture_storage_ai : false,
-      };
-      setFastSkipFrames(camInit.fastSkipFrames);
-      setFastResolution(camInit.fastResolution);
-      setFastJpegQuality(camInit.fastJpegQuality);
-      setCaptureStorageAi(camInit.captureStorageAi);
-      setInitCam(camInit);
+      setCaptureStorageAi(typeof hw.capture_storage_ai === 'boolean' ? hw.capture_storage_ai : false);
       const st: any = stRes.data;
       setSdReady(st?.sd_card_connected === true);
-
-      try {
-        const pm = await deviceTool.getPowerModeReq();
-        if (pm?.data?.current_mode) setPowerMode(pm.data.current_mode);
-      } catch (e) {
-        console.error('load power mode', e);
-      }
+      if (pmRes?.data?.current_mode) setPowerMode(pmRes.data.current_mode);
     } catch (e) {
       console.error(e);
     } finally {
@@ -183,31 +139,17 @@ export default function CaptureConfig() {
     .map((x) => x.trim())
     .filter(Boolean);
 
-  /* Global save: commits BOTH upload config and camera params. The upload
-   * config and capture_storage_ai are hot-reloaded (the runtime capture
-   * path re-reads them on every capture); only the wake-time camera params
-   * (fast_capture_*) need a reboot/next-wake, so we warn only when those
-   * actually changed. */
+  /* Global save: upload config + capture_storage_ai (both hot-reloaded).
+   * Sleep-wake fast_capture_* are saved on the device-tool page. */
   const saveAll = async () => {
     if (!cfg) return;
-    const wakeParamsChanged = fastSkipFrames !== initCam.fastSkipFrames
-      || fastResolution !== initCam.fastResolution
-      || fastJpegQuality !== initCam.fastJpegQuality;
     setSaving(true);
     try {
       await captureSettings.setUploadConfig(cfg);
       await hardwareManagement.setHardwareInfoReq({
-        fast_capture_skip_frames: fastSkipFrames,
-        fast_capture_resolution: fastResolution,
-        fast_capture_jpeg_quality: fastJpegQuality,
         capture_storage_ai: captureStorageAi,
       } as SetHardwareInfoReq);
-      if (wakeParamsChanged) {
-        toast.warning(i18n._('sys.capture_settings.saved_reboot_hint'));
-      } else {
-        toast.success(i18n._('sys.capture_settings.saved_immediate_hint'));
-      }
-      setInitCam({ fastSkipFrames, fastResolution, fastJpegQuality, captureStorageAi });
+      toast.success(i18n._('sys.capture_settings.saved_immediate_hint'));
     } catch (e) {
       console.error(e);
       toast.error(i18n._('sys.capture_settings.save_failed') ?? 'Save failed');
@@ -381,8 +323,14 @@ export default function CaptureConfig() {
                     <InfoTip text={i18n._('sys.capture_settings.upload_net_hint').toString()} />
                   </div>
                   <Select
-                    value={uploadNet}
-                    onValueChange={(v) => patch('upload_network', v)}
+                    /* Full-speed: locked to follow the system communication
+                     * type. Low-power: allow an explicit wake-upload netif. */
+                    value={isLowPower ? uploadNet : 'default'}
+                    onValueChange={(v) => {
+                      if (!isLowPower) return;
+                      patch('upload_network', v);
+                    }}
+                    disabled={!isLowPower}
                   >
                     <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 w-fit">
                       <SelectValue />
@@ -698,106 +646,7 @@ export default function CaptureConfig() {
         )}
       </div>
 
-      {/* ============ Camera params (collapsible) ============ */}
-      {/* Hidden in full-speed power mode: the sleep-wake quick path this
-       * section configures never runs while the device stays awake. */}
-      {powerMode !== 'full_speed' && (
-      <>
-      <Separator />
-      <div className="flex flex-col gap-2" ref={sleepSectionRef}>
-        <button
-          type="button"
-          className="flex w-full items-center justify-between text-left"
-          onClick={() => setCameraSectionOpen(o => !o)}
-        >
-          <div className="flex items-center gap-2">
-            <Label>{i18n._('sys.capture_settings.section_capture_params')}</Label>
-            <Tooltip mbEnhance>
-              <TooltipTrigger>
-                <div className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-gray-500">
-                  <SvgIcon className="h-4 w-4 text-gray-500" icon="info" />
-                </div>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-80 text-pretty">
-                <p>{i18n._('sys.hardware_management.capture_config_tip')}</p>
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-gray-500">
-            <SvgIcon
-              icon="right"
-              className={`h-4 w-4 transition-transform duration-200 ${
-                cameraSectionOpen ? 'rotate-90' : 'rotate-0'
-              }`}
-            />
-          </span>
-        </button>
-        {cameraSectionOpen && (
-          <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col gap-2">
-            {/* skip frames — local state, committed on global save */}
-            <div className="flex justify-between gap-4 items-center">
-              <Label>{i18n._('sys.hardware_management.fast_capture_skip_frames')}</Label>
-              <NumberField
-                className="w-24 text-right"
-                min={0}
-                max={300}
-                value={fastSkipFrames}
-                onCommit={setFastSkipFrames}
-              />
-            </div>
-            <Separator />
-
-            {/* resolution */}
-            <div className="flex justify-between gap-4 items-center">
-              <Label>{i18n._('sys.hardware_management.fast_capture_resolution')}</Label>
-              <Select
-                value={String(fastResolution)}
-                onValueChange={(v) => setFastResolution(Number(v ?? '0'))}
-              >
-                <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 w-32">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="0">1280x720</SelectItem>
-                  <SelectItem value="1">1920x1080</SelectItem>
-                  <SelectItem value="2">2688x1520</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <Separator />
-
-            {/* jpeg quality (with tooltip) */}
-            <div className="flex justify-between gap-4 items-center">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <Label className="shrink-0">
-                  {i18n._('sys.hardware_management.fast_capture_jpeg_quality')}
-                </Label>
-                <Tooltip mbEnhance>
-                  <TooltipTrigger>
-                    <div className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-gray-500">
-                      <SvgIcon className="h-4 w-4 text-gray-500" icon="info" />
-                    </div>
-                  </TooltipTrigger>
-                  <TooltipContent className="max-w-80 text-pretty">
-                    <p>{i18n._('sys.hardware_management.capture_jpeg_quality_tip')}</p>
-                  </TooltipContent>
-                </Tooltip>
-              </div>
-              <NumberField
-                className="w-24 text-right"
-                min={1}
-                max={100}
-                value={fastJpegQuality}
-                onCommit={setFastJpegQuality}
-              />
-            </div>
-          </div>
-        )}
-      </div>
-      </>
-      )}
-
-      {/* ============ Global save (commits both upload config + camera params) ============ */}
+      {/* ============ Global save (upload config + capture_storage_ai) ============ */}
       <Button variant="primary" disabled={saving} onClick={saveAll} className="mt-4">
         {saving ? '...' : i18n._('common.save')}
       </Button>

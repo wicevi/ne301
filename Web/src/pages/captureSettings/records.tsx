@@ -61,15 +61,15 @@ function tsFromId(id: string): number {
 }
 
 const TABS: { key: RecordState; labelKey: string }[] = [
-  { key: 'pending', labelKey: 'sys.capture_settings.state_pending' },
   { key: 'sent',    labelKey: 'sys.capture_settings.state_sent' },
+  { key: 'pending', labelKey: 'sys.capture_settings.state_pending' },
   { key: 'failed',  labelKey: 'sys.capture_settings.state_failed' },
   { key: 'local',   labelKey: 'sys.capture_settings.state_local' },
 ];
 
 export default function CaptureRecords() {
   const { i18n } = useLingui();
-  const [tab, setTab] = useState<RecordState>('pending');
+  const [tab, setTab] = useState<RecordState>('sent');
   const [records, setRecords] = useState<RecordInfo[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);

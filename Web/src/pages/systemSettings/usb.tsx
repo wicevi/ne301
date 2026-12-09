@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/dialog';
 import { toast } from 'sonner';
+import SvgIcon from '@/components/svg-icon';
 import systemSettings from '@/services/api/systemSettings';
 import { isUsableHostIp } from '@/utils/verify';
 
@@ -43,6 +44,8 @@ export default function UsbSettings() {
     const [netmask, setNetmask] = useState('');
     const [ipError, setIpError] = useState('');
     const [saving, setSaving] = useState(false);
+    /* Collapsed by default — most users leave USB alone. */
+    const [sectionOpen, setSectionOpen] = useState(false);
 
     const applyStatus = (s: UsbStatus) => {
         setStatus(s);
@@ -284,15 +287,33 @@ export default function UsbSettings() {
         </Dialog>
     );
 
+    const sectionHeader = (
+        <button
+          type="button"
+          className="flex w-full items-center justify-between text-left mt-4 mb-2"
+          onClick={() => setSectionOpen(o => !o)}
+        >
+            <p className="text-sm text-text-primary font-bold">
+                {i18n._('sys.system_management.usb_title')}
+            </p>
+            <SvgIcon
+              icon="right"
+              className={`h-4 w-4 shrink-0 text-gray-500 transition-transform duration-200 ${
+                    sectionOpen ? 'rotate-90' : 'rotate-0'
+                }`}
+            />
+        </button>
+    );
+
     if (loading) {
         return (
             <>
-                <p className="text-sm text-text-primary font-bold mt-4 mb-2">
-                    {i18n._('sys.system_management.usb_title')}
-                </p>
-                <div className="bg-gray-100 p-4 rounded-lg">
-                    <Skeleton className="h-10 w-full" />
-                </div>
+                {sectionHeader}
+                {sectionOpen && (
+                    <div className="bg-gray-100 p-4 rounded-lg">
+                        <Skeleton className="h-10 w-full" />
+                    </div>
+                )}
             </>
         );
     }
@@ -300,101 +321,101 @@ export default function UsbSettings() {
     if (!status) {
         return (
             <>
-                <p className="text-sm text-text-primary font-bold mt-4 mb-2">
-                    {i18n._('sys.system_management.usb_title')}
-                </p>
-                <div className="bg-gray-100 p-4 rounded-lg">
-                    <p className="text-sm text-gray-400">{i18n._('sys.system_management.usb_load_failed')}</p>
-                </div>
+                {sectionHeader}
+                {sectionOpen && (
+                    <div className="bg-gray-100 p-4 rounded-lg">
+                        <p className="text-sm text-gray-400">{i18n._('sys.system_management.usb_load_failed')}</p>
+                    </div>
+                )}
             </>
         );
     }
 
     return (
         <>
-            <p className="text-sm text-text-primary font-bold mt-4 mb-2">
-                {i18n._('sys.system_management.usb_title')}
-            </p>
-            <div className="flex flex-col gap-2 bg-gray-100 p-4 rounded-lg">
-                <div className="flex justify-between items-center">
-                    <div className="flex flex-col gap-1 max-w-[70%]">
-                        <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_switch')}</Label>
-                        <p className="text-xs text-gray-400">{i18n._('sys.system_management.usb_switch_hint')}</p>
-                        <p className={`text-xs font-medium ${status.running ? 'text-green-600' : 'text-gray-500'}`}>
-                            {status.running
-                                ? i18n._('sys.system_management.usb_running')
-                                : i18n._('sys.system_management.usb_stopped')}
-                        </p>
+            {sectionHeader}
+            {sectionOpen && (
+                <div className="flex flex-col gap-2 bg-gray-100 p-4 rounded-lg">
+                    <div className="flex justify-between items-center">
+                        <div className="flex flex-col gap-1 max-w-[70%]">
+                            <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_switch')}</Label>
+                            <p className="text-xs text-gray-400">{i18n._('sys.system_management.usb_switch_hint')}</p>
+                            <p className={`text-xs font-medium ${(status.enabled || status.running) ? 'text-green-600' : 'text-gray-500'}`}>
+                                {(status.enabled || status.running)
+                                    ? i18n._('sys.system_management.usb_running')
+                                    : i18n._('sys.system_management.usb_stopped')}
+                            </p>
+                        </div>
+                        <Switch
+                          checked={status.enabled}
+                          onCheckedChange={handleToggle}
+                          disabled={switching}
+                        />
                     </div>
-                    <Switch
-                      checked={status.enabled}
-                      onCheckedChange={handleToggle}
-                      disabled={switching}
-                    />
-                </div>
 
-                <div className="h-px bg-border" />
+                    <div className="h-px bg-border" />
 
-                <div className="flex justify-between items-center">
-                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_ip_mode')}</Label>
-                    <Select
-                      value={followAp ? 'follow' : 'custom'}
-                      onValueChange={(v) => setFollowAp(v === 'follow')}
-                    >
-                        <SelectTrigger
-                          className="bg-transparent border-0 !shadow-none !outline-none
+                    <div className="flex justify-between items-center">
+                        <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_ip_mode')}</Label>
+                        <Select
+                          value={followAp ? 'follow' : 'custom'}
+                          onValueChange={(v) => setFollowAp(v === 'follow')}
+                        >
+                            <SelectTrigger
+                              className="bg-transparent border-0 !shadow-none !outline-none
              focus:!outline-none focus:!ring-0 focus:!ring-offset-0 focus:!shadow-none focus:!border-transparent
              focus-visible:!outline-none focus-visible:!ring-0 focus-visible:!ring-offset-0
              text-right"
-                        >
-                            <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                            <SelectItem value="follow">{i18n._('sys.system_management.usb_ip_follow_ap')}</SelectItem>
-                            <SelectItem value="custom">{i18n._('sys.system_management.usb_ip_custom')}</SelectItem>
-                        </SelectContent>
-                    </Select>
-                </div>
-
-                {!followAp && (
-                    <div className="flex flex-col gap-2 mt-1">
-                        <div className="flex justify-between items-center">
-                            <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_ip_label')}</Label>
-                            <Input
-                              variant="ghost"
-                              value={ip}
-                              onChange={(e) => { setIp((e.target as HTMLInputElement).value); setIpError(''); }}
-                              placeholder="192.168.20.1"
-                              className="text-sm text-text-primary text-right"
-                            />
-                        </div>
-                        <div className="flex justify-between items-center">
-                            <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_netmask_label')}</Label>
-                            <Input
-                              variant="ghost"
-                              value={netmask}
-                              onChange={(e) => { setNetmask((e.target as HTMLInputElement).value); setIpError(''); }}
-                              placeholder="255.255.255.0"
-                              className="text-sm text-text-primary text-right"
-                            />
-                        </div>
-                        <p className="text-xs text-gray-400">{i18n._('sys.system_management.usb_ip_hint')}</p>
-                        {ipError && <p className="text-xs text-red-500 self-end">{ipError}</p>}
+                            >
+                                <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                                <SelectItem value="follow">{i18n._('sys.system_management.usb_ip_follow_ap')}</SelectItem>
+                                <SelectItem value="custom">{i18n._('sys.system_management.usb_ip_custom')}</SelectItem>
+                            </SelectContent>
+                        </Select>
                     </div>
-                )}
-                {/* Apply stays visible in BOTH modes: switching back to
-                 * follow-ap is also a saveable change - hiding the button
-                 * with the custom fields made that state impossible to
-                 * apply (or recover from). */}
-                <Button
-                  variant="primary"
-                  className="self-end"
-                  disabled={saving || !addressDirty()}
-                  onClick={handleSaveClick}
-                >
-                    {i18n._('sys.system_management.usb_apply')}
-                </Button>
-            </div>
+
+                    {!followAp && (
+                        <div className="flex flex-col gap-2 mt-1">
+                            <div className="flex justify-between items-center">
+                                <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_ip_label')}</Label>
+                                <Input
+                                  variant="ghost"
+                                  value={ip}
+                                  onChange={(e) => { setIp((e.target as HTMLInputElement).value); setIpError(''); }}
+                                  placeholder="192.168.20.1"
+                                  className="text-sm text-text-primary text-right"
+                                />
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.usb_netmask_label')}</Label>
+                                <Input
+                                  variant="ghost"
+                                  value={netmask}
+                                  onChange={(e) => { setNetmask((e.target as HTMLInputElement).value); setIpError(''); }}
+                                  placeholder="255.255.255.0"
+                                  className="text-sm text-text-primary text-right"
+                                />
+                            </div>
+                            <p className="text-xs text-gray-400">{i18n._('sys.system_management.usb_ip_hint')}</p>
+                            {ipError && <p className="text-xs text-red-500 self-end">{ipError}</p>}
+                        </div>
+                    )}
+                    {/* Apply stays visible in BOTH modes: switching back to
+                     * follow-ap is also a saveable change - hiding the button
+                     * with the custom fields made that state impossible to
+                     * apply (or recover from). */}
+                    <Button
+                      variant="primary"
+                      className="self-end"
+                      disabled={saving || !addressDirty()}
+                      onClick={handleSaveClick}
+                    >
+                        {i18n._('sys.system_management.usb_apply')}
+                    </Button>
+                </div>
+            )}
             {confirmOffDialog()}
             {confirmIpDialog()}
         </>

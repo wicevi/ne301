@@ -63,7 +63,7 @@ export interface SetHardwareInfoReq {
     aec: number;
     isp_mode: number;
     /* The following are optional — backend only updates fields that are present
-       in the request body. They are managed on the Capture Settings page. */
+       in the request body. fast_capture_* are edited on the device-tool page. */
     fast_capture_skip_frames?: number;
     fast_capture_resolution?: number;
     fast_capture_jpeg_quality?: number;

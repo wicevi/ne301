@@ -34,6 +34,7 @@ export default function NtpSettings() {
     const [serverErrors, setServerErrors] = useState<boolean[]>([false]);
     const [switching, setSwitching] = useState(false);
     const [saveLoading, setSaveLoading] = useState(false);
+    const [sectionOpen, setSectionOpen] = useState(true);
 
     const loadConfig = useCallback(async () => {
         try {
@@ -119,15 +120,33 @@ export default function NtpSettings() {
         }
     };
 
+    const sectionHeader = (
+        <button
+          type="button"
+          className="flex w-full items-center justify-between text-left mt-4 mb-2"
+          onClick={() => setSectionOpen(o => !o)}
+        >
+            <p className="text-sm text-text-primary font-bold">
+                {i18n._('sys.system_management.ntp_title')}
+            </p>
+            <SvgIcon
+              icon="right"
+              className={`h-4 w-4 shrink-0 text-gray-500 transition-transform duration-200 ${
+                    sectionOpen ? 'rotate-90' : 'rotate-0'
+                }`}
+            />
+        </button>
+    );
+
     if (loading) {
         return (
             <>
-                <p className="text-sm text-text-primary font-bold mt-4 mb-2">
-                    {i18n._('sys.system_management.ntp_title')}
-                </p>
-                <div className="bg-gray-100 p-4 rounded-lg">
-                    <Skeleton className="h-10 w-full" />
-                </div>
+                {sectionHeader}
+                {sectionOpen && (
+                    <div className="bg-gray-100 p-4 rounded-lg">
+                        <Skeleton className="h-10 w-full" />
+                    </div>
+                )}
             </>
         );
     }
@@ -135,91 +154,93 @@ export default function NtpSettings() {
     if (loadFailed) {
         return (
             <>
-                <p className="text-sm text-text-primary font-bold mt-4 mb-2">
-                    {i18n._('sys.system_management.ntp_title')}
-                </p>
-                <div className="bg-gray-100 p-4 rounded-lg">
-                    <p className="text-sm text-gray-400">{i18n._('sys.system_management.ntp_load_failed')}</p>
-                </div>
+                {sectionHeader}
+                {sectionOpen && (
+                    <div className="bg-gray-100 p-4 rounded-lg">
+                        <p className="text-sm text-gray-400">{i18n._('sys.system_management.ntp_load_failed')}</p>
+                    </div>
+                )}
             </>
         );
     }
 
     return (
         <>
-            <p className="text-sm text-text-primary font-bold mt-4 mb-2">
-                {i18n._('sys.system_management.ntp_title')}
-            </p>
-            <div className="flex flex-col gap-2 bg-gray-100 p-4 rounded-lg">
-                {/* Enable switch: plain label-left / switch-right row like the
-                    login-password section; hint and status are full-width
-                    lines below the row. */}
-                <div className="flex justify-between items-center">
-                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.ntp_enable')}</Label>
-                    <Switch
-                      checked={enable}
-                      onCheckedChange={handleToggle}
-                      disabled={switching}
-                    />
-                </div>
-                <p className="text-xs text-gray-400">{i18n._('sys.system_management.ntp_switch_hint')}</p>
-                <p className={`text-xs font-medium ${running ? 'text-green-600' : 'text-gray-500'}`}>
-                    {running === undefined
-                        ? '-'
-                        : i18n._(running
-                            ? 'sys.system_management.ntp_status_running'
-                            : 'sys.system_management.ntp_status_stopped')}
-                </p>
-
-                {/* Server list, relevant while enabled */}
-                {enable && (
-                    <>
-                        <Separator />
+            {sectionHeader}
+            {sectionOpen && (
+                <>
+                    <div className="flex flex-col gap-2 bg-gray-100 p-4 rounded-lg">
+                        {/* Enable switch: plain label-left / switch-right row like the
+                            login-password section; hint and status are full-width
+                            lines below the row. */}
                         <div className="flex justify-between items-center">
-                            <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.ntp_servers')}</Label>
-                            {servers.length < NTP_SERVER_MAX_COUNT && (
-                                <Button variant="outline" size="sm" onClick={addServer} disabled={saveLoading}>
-                                    <SvgIcon icon="add" className="w-4 h-4 mr-1" />
-                                    {i18n._('sys.system_management.ntp_add')}
-                                </Button>
-                            )}
+                            <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.ntp_enable')}</Label>
+                            <Switch
+                              checked={enable}
+                              onCheckedChange={handleToggle}
+                              disabled={switching}
+                            />
                         </div>
-                        {servers.map((server, index) => (
-                            <div key={index} className="flex flex-col gap-1">
+                        <p className="text-xs text-gray-400">{i18n._('sys.system_management.ntp_switch_hint')}</p>
+                        <p className={`text-xs font-medium ${running ? 'text-green-600' : 'text-gray-500'}`}>
+                            {running === undefined
+                                ? '-'
+                                : i18n._(running
+                                    ? 'sys.system_management.ntp_status_running'
+                                    : 'sys.system_management.ntp_status_stopped')}
+                        </p>
+
+                        {/* Server list, relevant while enabled */}
+                        {enable && (
+                            <>
                                 <Separator />
-                                <div className="flex justify-between gap-2 items-center">
-                                    <Input
-                                      variant="ghost"
-                                      value={server}
-                                      maxLength={NTP_SERVER_NAME_MAX}
-                                      placeholder="ntp.aliyun.com"
-                                      className="text-sm text-text-primary text-right"
-                                      onChange={(e) => patchServer(index, (e.target as HTMLInputElement).value)}
-                                    />
-                                    {servers.length > 1 && (
-                                        <Button variant="ghost" size="sm" onClick={() => removeServer(index)} disabled={saveLoading}>
-                                            <SvgIcon icon="close" className="w-4 h-4" />
+                                <div className="flex justify-between items-center">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.ntp_servers')}</Label>
+                                    {servers.length < NTP_SERVER_MAX_COUNT && (
+                                        <Button variant="outline" size="sm" onClick={addServer} disabled={saveLoading}>
+                                            <SvgIcon icon="add" className="w-4 h-4 mr-1" />
+                                            {i18n._('sys.system_management.ntp_add')}
                                         </Button>
                                     )}
                                 </div>
-                                {serverErrors[index] && (
-                                    <p className="text-red-500 text-sm self-end">
-                                        {i18n._('sys.system_management.format_error')}
-                                    </p>
-                                )}
-                            </div>
-                        ))}
-                        <p className="text-xs text-gray-400">{i18n._('sys.system_management.ntp_server_hint')}</p>
-                    </>
-                )}
-            </div>
-            {/* Save lives OUTSIDE the card, bottom-right — same as the
-                login-password section above. */}
-            {enable && (
-                <Button variant="primary" className="mt-4 grow-0 self-end" onClick={handleSave} disabled={saveLoading}>
-                    {saveLoading && <div className="w-4 h-4 mr-2 animate-spin rounded-full border-2 border-white border-t-transparent" />}
-                    {i18n._('common.save')}
-                </Button>
+                                {servers.map((server, index) => (
+                                    <div key={index} className="flex flex-col gap-1">
+                                        <Separator />
+                                        <div className="flex justify-between gap-2 items-center">
+                                            <Input
+                                              variant="ghost"
+                                              value={server}
+                                              maxLength={NTP_SERVER_NAME_MAX}
+                                              placeholder="ntp.aliyun.com"
+                                              className="text-sm text-text-primary text-right"
+                                              onChange={(e) => patchServer(index, (e.target as HTMLInputElement).value)}
+                                            />
+                                            {servers.length > 1 && (
+                                                <Button variant="ghost" size="sm" onClick={() => removeServer(index)} disabled={saveLoading}>
+                                                    <SvgIcon icon="close" className="w-4 h-4" />
+                                                </Button>
+                                            )}
+                                        </div>
+                                        {serverErrors[index] && (
+                                            <p className="text-red-500 text-sm self-end">
+                                                {i18n._('sys.system_management.format_error')}
+                                            </p>
+                                        )}
+                                    </div>
+                                ))}
+                                <p className="text-xs text-gray-400">{i18n._('sys.system_management.ntp_server_hint')}</p>
+                            </>
+                        )}
+                    </div>
+                    {/* Save lives OUTSIDE the card, bottom-right — same as the
+                        login-password section above. */}
+                    {enable && (
+                        <Button variant="primary" className="mt-4 grow-0 self-end" onClick={handleSave} disabled={saveLoading}>
+                            {saveLoading && <div className="w-4 h-4 mr-2 animate-spin rounded-full border-2 border-white border-t-transparent" />}
+                            {i18n._('common.save')}
+                        </Button>
+                    )}
+                </>
             )}
         </>
     );

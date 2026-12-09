@@ -25,7 +25,7 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
     const { i18n } = useLingui();
     const isMobile = useIsMobile();
     const [isLoading, setIsLoading] = useState(false);
-    const { switchNetworkTypeReq, getNetworkStatusReq } = systemSettings;
+    const { switchNetworkTypeReq, getNetworkStatusReq, setPreferredCommTypeReq } = systemSettings;
     const { getCommunicationData, communicationData } = useCommunicationData();
     const [netWorkStatus, setNetWorkStatus] = useState<any>(null);
     const [communicationMode, setCommunicationMode] = useState(communicationData?.selected_type ?? 'wifi');
@@ -93,8 +93,11 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
         setCommunicationMode(communicationModeDialogValue.current);
         try {
             setIsLoading(true);
-            const switchTimeoutMs = communicationModeDialogValue.current === 'halow' ? 30000 : 3000;
-            await switchNetworkTypeReq({ type: communicationModeDialogValue.current, timeout_ms: switchTimeoutMs });
+            /* Stay under axios's 30s default so the firmware reply is visible.
+             * WiFi ~20s, HaLow ~25s (scan+join); cellular/PoE stay short. */
+            const t = communicationModeDialogValue.current;
+            const switchTimeoutMs = t === 'halow' ? 25000 : t === 'wifi' ? 20000 : 3000;
+            await switchNetworkTypeReq({ type: t, timeout_ms: switchTimeoutMs });
             await getNetworkStatus();
         } catch (error) {
             // eslint-disable-next-line no-console
@@ -147,19 +150,53 @@ export default function Communication({ setCurrentPage }: { setCurrentPage: (pag
 
     const isAutoSelection = netWorkStatus?.is_auto_selection ?? netWorkStatus?.preferred_type === 'none';
 
+    const handleChangeSelectionMode = async (mode: 'auto' | 'manual') => {
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
+        const wantAuto = mode === 'auto';
+        if (wantAuto === isAutoSelection) return;
+        try {
+            setIsLoading(true);
+            if (wantAuto) {
+                await setPreferredCommTypeReq({ preferred_type: 'none', auto_priority: true });
+            } else {
+                /* Pin whatever panel is currently open as the preferred type. */
+                await setPreferredCommTypeReq({
+                    preferred_type: communicationMode || 'wifi',
+                    auto_priority: false,
+                });
+            }
+            await getNetworkStatus();
+        } catch (error) {
+            // eslint-disable-next-line no-console
+            console.error(error);
+            await refreshNetworkStatusQuiet();
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
     return (
         <div>
             {isMobile && renderBackSlot()}
             <div className="flex gap-2 justify-between items-center my-4">
                 <Label className="text-sm font-bold text-text-primary">{i18n._('sys.system_management.change_communication')}</Label>
                 <div className="flex items-center gap-2">
-                    {!isLoading && netWorkStatus && (
-                        <span className="text-sm text-text-secondary shrink-0">
-                            {isAutoSelection
-                                ? i18n._('sys.system_management.comm_selection_auto')
-                                : i18n._('sys.system_management.comm_selection_manual')}
-                        </span>
-                    )}
+                    <Select
+                      value={isAutoSelection ? 'auto' : 'manual'}
+                      onValueChange={(v) => handleChangeSelectionMode(v as 'auto' | 'manual')}
+                      disabled={isLoading || autoReconnecting || !netWorkStatus}
+                    >
+                        <SelectTrigger className="w-fit">
+                            <SelectValue placeholder={i18n._('sys.system_management.comm_selection_mode')} />
+                        </SelectTrigger>
+                        <SelectContent>
+                            <SelectItem value="auto">{i18n._('sys.system_management.comm_selection_auto')}</SelectItem>
+                            <SelectItem value="manual">{i18n._('sys.system_management.comm_selection_manual')}</SelectItem>
+                        </SelectContent>
+                    </Select>
                     <Select value={communicationMode} onValueChange={(value) => openCommunicationModeDialog(value)} disabled={isLoading || autoReconnecting}>
                         <SelectTrigger>
                             <SelectValue placeholder={i18n._('sys.system_management.communication_mode')} />

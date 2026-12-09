@@ -22,13 +22,12 @@ const DEFAULT_CONFIG: DayNightConfig = {
     night_threshold: 20,
     day_threshold: 80,
   },
-  ir_brightness: 50,
+  ir_brightness: 100,
 };
 
 const pad2 = (n: number) => n.toString().padStart(2, '0');
 
-const clampPct = (raw: number) =>
-  Math.max(0, Math.min(100, Number.isFinite(raw) ? Math.round(raw) : 0));
+const clampPct = (raw: number) => Math.max(0, Math.min(100, Number.isFinite(raw) ? Math.round(raw) : 0));
 
 /**
  * Live ambient-light percentage: polls the day/night status once per second.
@@ -169,8 +168,8 @@ export default function DayNightLogicConfig({ logic }: { logic: 'schedule' | 'ad
     }
 
     if (
-      night === cfg.light_sensor.night_threshold &&
-      day === cfg.light_sensor.day_threshold
+      night === cfg.light_sensor.night_threshold
+      && day === cfg.light_sensor.day_threshold
     ) {
       setNightDraft(null);
       setDayDraft(null);

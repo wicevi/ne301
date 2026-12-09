@@ -20,7 +20,6 @@ import Player from './player';
 import ToolGuide from './tool-guide';
 import TriggerConfig from './trigger-config';
 import { getItem } from '@/utils/storage';
-import { useNavigate } from 'react-router-dom';
 
 import deviceTool, {
   type AiParams,
@@ -28,7 +27,7 @@ import deviceTool, {
   type StreamResolution,
   type RuntimeCaptureConfig,
 } from '@/services/api/deviceTool';
-import hardwareManagement from '@/services/api/hardware-management';
+import hardwareManagement, { type SetHardwareInfoReq } from '@/services/api/hardware-management';
 import systemApis from '@/services/api/system';
 
 import DeviceToolSkeleton from './skeleton';
@@ -63,7 +62,6 @@ export interface ToolGuideProps {
 
 export default function DeviceTool() {
   const { i18n } = useLingui();
-  const navigate = useNavigate();
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   // configImageTrigger
@@ -80,15 +78,29 @@ export default function DeviceTool() {
     stopVideoStreamReq,
     toggleAiReq,
   } = deviceTool;
-  const { getSysClkConfigReq, setSysClkConfigReq } = hardwareManagement;
+  const { getSysClkConfigReq, setSysClkConfigReq, getHardwareInfoReq, setHardwareInfoReq } = hardwareManagement;
   const videoRendererInstance = useRef<H264Player | null>(null);
   const { uploadOTAFileReq, reloadModelReq, preCheckReq } = systemApis;
   const { setIsAiInference, setAiStatus, aiStatus } = useAiStatusStore();
   const [curPowerModel, setCurPowerModel] = useState<string>('full_speed');
+  /* Collapsible blocks under AI params. Open state follows power mode:
+   * low-power → sleep-wake shown+open, stream/runtime closed;
+   * full-speed → sleep-wake hidden, stream/runtime open. */
+  const [sleepCapOpen, setSleepCapOpen] = useState(false);
+  const [streamParamsOpen, setStreamParamsOpen] = useState(true);
+  const [runtimeCapOpen, setRuntimeCapOpen] = useState(true);
+  const isLowPower = curPowerModel !== 'full_speed';
+  useEffect(() => {
+    setSleepCapOpen(isLowPower);
+    setStreamParamsOpen(!isLowPower);
+    setRuntimeCapOpen(!isLowPower);
+  }, [isLowPower]);
   const handlePowerModelChange = async (value: string) => {
     try {
       await switchPowerModeReq({ mode: value as 'full_speed' | 'low_power' });
       setCurPowerModel(value);
+      /* Header sleep button listens for this — no poll (would block 90s idle sleep). */
+      window.dispatchEvent(new CustomEvent('power-mode-changed', { detail: { mode: value } }));
     } catch (error) {
       console.error('handlePowerModelChange', error);
       throw error;
@@ -188,6 +200,40 @@ export default function DeviceTool() {
       throw error;
     } finally {
       setRuntimeCapSaving(false);
+    }
+  };
+
+  // Sleep-wake (fast) capture params — moved here from capture-settings so
+  // they sit with the other camera knobs on the debug page.
+  const [fastSkipFrames, setFastSkipFrames] = useState(0);
+  const [fastResolution, setFastResolution] = useState(0);
+  const [fastJpegQuality, setFastJpegQuality] = useState(85);
+  const [sleepCapSaving, setSleepCapSaving] = useState(false);
+  const loadSleepCapture = async () => {
+    try {
+      const res = await getHardwareInfoReq();
+      const hw = res.data;
+      setFastSkipFrames(typeof hw.fast_capture_skip_frames === 'number' ? hw.fast_capture_skip_frames : 0);
+      setFastResolution(typeof hw.fast_capture_resolution === 'number' ? hw.fast_capture_resolution : 0);
+      setFastJpegQuality(typeof hw.fast_capture_jpeg_quality === 'number' ? hw.fast_capture_jpeg_quality : 85);
+    } catch (error) {
+      console.error('loadSleepCapture', error);
+    }
+  };
+  const handleSleepCapSave = async () => {
+    try {
+      setSleepCapSaving(true);
+      await setHardwareInfoReq({
+        fast_capture_skip_frames: fastSkipFrames,
+        fast_capture_resolution: fastResolution,
+        fast_capture_jpeg_quality: fastJpegQuality,
+      } as SetHardwareInfoReq);
+      toast.warning(i18n._('sys.capture_settings.saved_reboot_hint'));
+    } catch (error) {
+      console.error('handleSleepCapSave', error);
+      throw error;
+    } finally {
+      setSleepCapSaving(false);
     }
   };
 
@@ -304,6 +350,7 @@ export default function DeviceTool() {
         getAiStatus(),
         loadStreamConfig(),
         loadRuntimeCapture(),
+        loadSleepCapture(),
         // initTriggerConfig(),
         initPowerMode(),
         getAiParams(),
@@ -513,20 +560,134 @@ export default function DeviceTool() {
                               </div>
                             </>
                           )}
+                          {/* Sleep-wake capture — only in low-power (hidden in
+                           * full-speed); shown ahead of stream/runtime and open
+                           * by default when visible. */}
+                          {isLowPower && (
+                            <>
+                              <Separator className="my-2" />
+                              <div className="flex flex-col">
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center justify-between text-left"
+                                  onClick={() => setSleepCapOpen(o => !o)}
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <p className="text-sm font-semibold text-text-primary">
+                                      {i18n._('sys.device_tool.sleep_capture_shortcut')}
+                                    </p>
+                                    <Tooltip mbEnhance>
+                                      <TooltipTrigger>
+                                        <div className="w-4 flex justify-center items-center">
+                                          <SvgIcon className="w-4 h-4" icon="info" />
+                                        </div>
+                                      </TooltipTrigger>
+                                      <TooltipContent className="max-w-80 text-pretty">
+                                        <p>{i18n._('sys.hardware_management.capture_config_tip')}</p>
+                                      </TooltipContent>
+                                    </Tooltip>
+                                  </div>
+                                  <SvgIcon
+                                    icon="right"
+                                    className={`h-4 w-4 shrink-0 text-gray-500 transition-transform duration-200 ${
+                                      sleepCapOpen ? 'rotate-90' : 'rotate-0'
+                                    }`}
+                                  />
+                                </button>
+                                {sleepCapOpen && (
+                                  <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col">
+                                    <div className="flex justify-between gap-2 flex-1 pr-0">
+                                      <Label className="text-sm text-text-primary shrink-0">
+                                        {i18n._('sys.hardware_management.fast_capture_skip_frames')}
+                                      </Label>
+                                      <NumberField
+                                        className="w-24 text-right"
+                                        min={0}
+                                        max={300}
+                                        value={fastSkipFrames}
+                                        onCommit={setFastSkipFrames}
+                                      />
+                                    </div>
+                                    <Separator className="my-2" />
+                                    <div className="flex justify-between gap-2 flex-1 pr-0">
+                                      <Label className="text-sm text-text-primary shrink-0">
+                                        {i18n._('sys.hardware_management.fast_capture_resolution')}
+                                      </Label>
+                                      <Select
+                                        value={String(fastResolution)}
+                                        onValueChange={v => setFastResolution(Number(v ?? '0'))}
+                                      >
+                                        <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent w-32">
+                                          <SelectValue />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                          <SelectItem value="0">1280x720</SelectItem>
+                                          <SelectItem value="1">1920x1080</SelectItem>
+                                          <SelectItem value="2">2688x1520</SelectItem>
+                                        </SelectContent>
+                                      </Select>
+                                    </div>
+                                    <Separator className="my-2" />
+                                    <div className="flex justify-between gap-2 flex-1 pr-0">
+                                      <div className="flex items-center gap-2">
+                                        <Label className="text-sm text-text-primary shrink-0">
+                                          {i18n._('sys.hardware_management.fast_capture_jpeg_quality')}
+                                        </Label>
+                                        <Tooltip mbEnhance>
+                                          <TooltipTrigger>
+                                            <div className="w-4 flex justify-center items-center">
+                                              <SvgIcon className="w-4 h-4" icon="info" />
+                                            </div>
+                                          </TooltipTrigger>
+                                          <TooltipContent className="max-w-80 text-pretty">
+                                            <p>{i18n._('sys.hardware_management.capture_jpeg_quality_tip')}</p>
+                                          </TooltipContent>
+                                        </Tooltip>
+                                      </div>
+                                      <NumberField
+                                        className="w-24 text-right"
+                                        min={1}
+                                        max={100}
+                                        value={fastJpegQuality}
+                                        onCommit={setFastJpegQuality}
+                                      />
+                                    </div>
+                                    <div className="flex justify-end mt-4">
+                                      <Button
+                                        variant="primary"
+                                        disabled={sleepCapSaving}
+                                        onClick={handleSleepCapSave}
+                                      >
+                                        {sleepCapSaving ? (
+                                          <div className="w-full h-full flex items-center justify-center">
+                                            <div
+                                              className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
+                                              aria-label="loading"
+                                            />
+                                          </div>
+                                        ) : (
+                                          i18n._('common.save')
+                                        )}
+                                      </Button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          )}
                           <Separator className="my-2" />
-                          {/* Live video stream parameters — heading row plus a
-                           * bordered sub-card, mirroring 媒体流设置 below */}
-                          <div className="flex items-center justify-between">
-                            <p className="text-sm font-semibold text-text-primary">
-                              {i18n._('sys.device_tool.stream_params')}
-                            </p>
-                          </div>
-                          <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col">
-                            <div className="flex justify-between gap-2 flex-1 pr-0">
+                          {/* Live video stream parameters — collapsed by default
+                           * in low-power, expanded in full-speed. */}
+                          <div className="flex flex-col">
+                            <button
+                              type="button"
+                              className="flex w-full items-center justify-between text-left"
+                              onClick={() => setStreamParamsOpen(o => !o)}
+                            >
                               <div className="flex items-center gap-2">
-                                <Label className="text-sm text-text-primary shrink-0">
-                                  {i18n._('sys.device_tool.stream_resolution')}
-                                </Label>
+                                <p className="text-sm font-semibold text-text-primary">
+                                  {i18n._('sys.device_tool.stream_params')}
+                                </p>
                                 <Tooltip mbEnhance>
                                   <TooltipTrigger>
                                     <div className="w-4 flex justify-center items-center">
@@ -534,131 +695,132 @@ export default function DeviceTool() {
                                     </div>
                                   </TooltipTrigger>
                                   <TooltipContent className="max-w-80 text-pretty">
-                                    <p>{i18n._('sys.device_tool.stream_resolution_note')}</p>
+                                    <p>{i18n._('sys.device_tool.stream_params_note')}</p>
                                   </TooltipContent>
                                 </Tooltip>
                               </div>
-                              <Select
-                                value={streamCfg.resolution}
-                                onValueChange={value => setStreamCfg(p => ({
-                                  ...p,
-                                  resolution: value as StreamResolution,
-                                }))}
-                              >
-                                <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
-                                  <SelectValue placeholder={i18n._('sys.device_tool.stream_resolution')} />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="pipe2">
-                                    {i18n._('sys.device_tool.stream_res_pipe2')}
-                                  </SelectItem>
-                                  <SelectItem value="720p">
-                                    {i18n._('sys.device_tool.stream_res_main_720')}
-                                  </SelectItem>
-                                  <SelectItem value="1080p">
-                                    {i18n._('sys.device_tool.stream_res_main_1080')}
-                                  </SelectItem>
-                                </SelectContent>
-                              </Select>
-                            </div>
-                            <Separator className="my-2" />
-                            <div className="flex justify-between gap-2 flex-1 pr-0">
-                              <Label className="text-sm text-text-primary shrink-0">
-                                {i18n._('sys.device_tool.stream_bitrate')}
-                              </Label>
-                              <div className="flex items-center gap-1">
-                                <NumberField
-                                  className="w-24 text-right"
-                                  min={256}
-                                  max={8192}
-                                  value={streamCfg.bitrate_kbps}
-                                  onCommit={(v: number) => setStreamCfg(p => ({
-                                    ...p,
-                                    bitrate_kbps: v,
-                                  }))}
-                                />
-                                <span className="text-xs text-text-secondary">kbps</span>
-                              </div>
-                            </div>
-                            <Separator className="my-2" />
-                            <div className="flex justify-between gap-2 flex-1 pr-0">
-                              <Label className="text-sm text-text-primary shrink-0">
-                                {i18n._('sys.device_tool.stream_gop')}
-                              </Label>
-                              <Select
-                                value={String(streamCfg.gop_sec)}
-                                onValueChange={value => setStreamCfg(p => ({
-                                  ...p,
-                                  gop_sec: Number(value) as 1 | 2 | 4,
-                                }))}
-                              >
-                                <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
-                                  <SelectValue placeholder={i18n._('sys.device_tool.stream_gop')} />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="1">{i18n._('sys.device_tool.stream_gop_1s')}</SelectItem>
-                                  <SelectItem value="2">{i18n._('sys.device_tool.stream_gop_2s')}</SelectItem>
-                                  <SelectItem value="4">{i18n._('sys.device_tool.stream_gop_4s')}</SelectItem>
-                                </SelectContent>
-                              </Select>
-                            </div>
-                            <div className="flex justify-end mt-4">
-                              <Button
-                                variant="primary"
-                                disabled={streamSaving}
-                                onClick={handleStreamSave}
-                              >
-                                {streamSaving ? (
-                                  <div className="w-full h-full flex items-center justify-center">
-                                    <div
-                                      className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
-                                      aria-label="loading"
+                              <SvgIcon
+                                icon="right"
+                                className={`h-4 w-4 shrink-0 text-gray-500 transition-transform duration-200 ${
+                                  streamParamsOpen ? 'rotate-90' : 'rotate-0'
+                                }`}
+                              />
+                            </button>
+                            {streamParamsOpen && (
+                              <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col">
+                                <div className="flex justify-between gap-2 flex-1 pr-0">
+                                  <div className="flex items-center gap-2">
+                                    <Label className="text-sm text-text-primary shrink-0">
+                                      {i18n._('sys.device_tool.stream_resolution')}
+                                    </Label>
+                                    <Tooltip mbEnhance>
+                                      <TooltipTrigger>
+                                        <div className="w-4 flex justify-center items-center">
+                                          <SvgIcon className="w-4 h-4" icon="info" />
+                                        </div>
+                                      </TooltipTrigger>
+                                      <TooltipContent className="max-w-80 text-pretty">
+                                        <p>{i18n._('sys.device_tool.stream_resolution_note')}</p>
+                                      </TooltipContent>
+                                    </Tooltip>
+                                  </div>
+                                  <Select
+                                    value={streamCfg.resolution}
+                                    onValueChange={value => setStreamCfg(p => ({
+                                      ...p,
+                                      resolution: value as StreamResolution,
+                                    }))}
+                                  >
+                                    <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
+                                      <SelectValue placeholder={i18n._('sys.device_tool.stream_resolution')} />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="pipe2">
+                                        {i18n._('sys.device_tool.stream_res_pipe2')}
+                                      </SelectItem>
+                                      <SelectItem value="720p">
+                                        {i18n._('sys.device_tool.stream_res_main_720')}
+                                      </SelectItem>
+                                      <SelectItem value="1080p">
+                                        {i18n._('sys.device_tool.stream_res_main_1080')}
+                                      </SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                                <Separator className="my-2" />
+                                <div className="flex justify-between gap-2 flex-1 pr-0">
+                                  <Label className="text-sm text-text-primary shrink-0">
+                                    {i18n._('sys.device_tool.stream_bitrate')}
+                                  </Label>
+                                  <div className="flex items-center gap-1">
+                                    <NumberField
+                                      className="w-24 text-right"
+                                      min={256}
+                                      max={8192}
+                                      value={streamCfg.bitrate_kbps}
+                                      onCommit={(v: number) => setStreamCfg(p => ({
+                                        ...p,
+                                        bitrate_kbps: v,
+                                      }))}
                                     />
+                                    <span className="text-xs text-text-secondary">kbps</span>
                                   </div>
-                                ) : (
-                                  i18n._('common.save')
-                                )}
-                              </Button>
-                            </div>
-                          </div>
-                          <Separator className="my-2" />
-                          {/* Runtime capture parameters — same heading+bordered
-                           * sub-card style as the stream params block above */}
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2">
-                              <p className="text-sm font-semibold text-text-primary">
-                                {i18n._('sys.device_tool.runtime_capture_params')}
-                              </p>
-                              <Tooltip mbEnhance>
-                                <TooltipTrigger>
-                                  <div className="w-4 flex justify-center items-center">
-                                    <SvgIcon className="w-4 h-4" icon="info" />
-                                  </div>
-                                </TooltipTrigger>
-                                <TooltipContent className="max-w-80 text-pretty">
-                                  <p>{i18n._('sys.device_tool.runtime_capture_params_note')}</p>
-                                </TooltipContent>
-                              </Tooltip>
-                            </div>
-                            {/* Low-power mode: captures while asleep come from
-                             * the sleep-wake quick path on the capture-settings
-                             * page — jump straight to that section. */}
-                            {curPowerModel !== 'full_speed' && (
-                              <Button
-                                variant="outline"
-                                className="h-7 px-2 text-xs"
-                                onClick={() => navigate('/capture-settings?focus=sleep-wake')}
-                              >
-                                {i18n._('sys.device_tool.sleep_capture_shortcut')}
-                              </Button>
+                                </div>
+                                <Separator className="my-2" />
+                                <div className="flex justify-between gap-2 flex-1 pr-0">
+                                  <Label className="text-sm text-text-primary shrink-0">
+                                    {i18n._('sys.device_tool.stream_gop')}
+                                  </Label>
+                                  <Select
+                                    value={String(streamCfg.gop_sec)}
+                                    onValueChange={value => setStreamCfg(p => ({
+                                      ...p,
+                                      gop_sec: Number(value) as 1 | 2 | 4,
+                                    }))}
+                                  >
+                                    <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
+                                      <SelectValue placeholder={i18n._('sys.device_tool.stream_gop')} />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="1">{i18n._('sys.device_tool.stream_gop_1s')}</SelectItem>
+                                      <SelectItem value="2">{i18n._('sys.device_tool.stream_gop_2s')}</SelectItem>
+                                      <SelectItem value="4">{i18n._('sys.device_tool.stream_gop_4s')}</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                                <div className="flex justify-end mt-4">
+                                  <Button
+                                    variant="primary"
+                                    disabled={streamSaving}
+                                    onClick={handleStreamSave}
+                                  >
+                                    {streamSaving ? (
+                                      <div className="w-full h-full flex items-center justify-center">
+                                        <div
+                                          className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
+                                          aria-label="loading"
+                                        />
+                                      </div>
+                                    ) : (
+                                      i18n._('common.save')
+                                    )}
+                                  </Button>
+                                </div>
+                              </div>
                             )}
                           </div>
-                          <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col">
-                            <div className="flex justify-between gap-2 flex-1 pr-0">
+                          <Separator className="my-2" />
+                          {/* Runtime capture — same open/close rule as stream. */}
+                          <div className="flex flex-col">
+                            <button
+                              type="button"
+                              className="flex w-full items-center justify-between text-left"
+                              onClick={() => setRuntimeCapOpen(o => !o)}
+                            >
                               <div className="flex items-center gap-2">
-                                <Label className="text-sm text-text-primary shrink-0">
-                                  {i18n._('sys.device_tool.runtime_capture_resolution')}
-                                </Label>
+                                <p className="text-sm font-semibold text-text-primary">
+                                  {i18n._('sys.device_tool.runtime_capture_params')}
+                                </p>
                                 <Tooltip mbEnhance>
                                   <TooltipTrigger>
                                     <div className="w-4 flex justify-center items-center">
@@ -666,74 +828,101 @@ export default function DeviceTool() {
                                     </div>
                                   </TooltipTrigger>
                                   <TooltipContent className="max-w-80 text-pretty">
-                                    <p>{i18n._('sys.device_tool.runtime_capture_resolution_hint')}</p>
+                                    <p>{i18n._('sys.device_tool.runtime_capture_params_note')}</p>
                                   </TooltipContent>
                                 </Tooltip>
                               </div>
-                              <Select
-                                value={captureResFromStream}
-                                onValueChange={handleCapResChange}
-                              >
-                                <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
-                                  <SelectValue placeholder={i18n._('sys.device_tool.runtime_capture_resolution')} />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="4mp">4MP</SelectItem>
-                                  <SelectItem value="720p">720P</SelectItem>
-                                  <SelectItem value="1080p">1080P</SelectItem>
-                                </SelectContent>
-                              </Select>
-                            </div>
-                            <Separator className="my-2" />
-                            <div className="flex justify-between gap-2 flex-1 pr-0">
-                              <Label className="text-sm text-text-primary shrink-0">
-                                {i18n._('sys.device_tool.runtime_capture_skip_frames')}
-                              </Label>
-                              <NumberField
-                                className="w-24 text-right"
-                                min={0}
-                                max={30}
-                                value={runtimeCap.runtime_capture_skip_frames}
-                                onCommit={(v: number) => setRuntimeCap(p => ({
-                                  ...p,
-                                  runtime_capture_skip_frames: v,
-                                }))}
+                              <SvgIcon
+                                icon="right"
+                                className={`h-4 w-4 shrink-0 text-gray-500 transition-transform duration-200 ${
+                                  runtimeCapOpen ? 'rotate-90' : 'rotate-0'
+                                }`}
                               />
-                            </div>
-                            <Separator className="my-2" />
-                            <div className="flex justify-between gap-2 flex-1 pr-0">
-                              <Label className="text-sm text-text-primary shrink-0">
-                                {i18n._('sys.device_tool.runtime_capture_jpeg_quality')}
-                              </Label>
-                              <NumberField
-                                className="w-24 text-right"
-                                min={1}
-                                max={100}
-                                value={runtimeCap.runtime_capture_jpeg_quality}
-                                onCommit={(v: number) => setRuntimeCap(p => ({
-                                  ...p,
-                                  runtime_capture_jpeg_quality: v,
-                                }))}
-                              />
-                            </div>
-                            <div className="flex justify-end mt-4">
-                              <Button
-                                variant="primary"
-                                disabled={runtimeCapSaving}
-                                onClick={handleRuntimeCapSave}
-                              >
-                                {runtimeCapSaving ? (
-                                  <div className="w-full h-full flex items-center justify-center">
-                                    <div
-                                      className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
-                                      aria-label="loading"
-                                    />
+                            </button>
+                            {runtimeCapOpen && (
+                              <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col">
+                                <div className="flex justify-between gap-2 flex-1 pr-0">
+                                  <div className="flex items-center gap-2">
+                                    <Label className="text-sm text-text-primary shrink-0">
+                                      {i18n._('sys.device_tool.runtime_capture_resolution')}
+                                    </Label>
+                                    <Tooltip mbEnhance>
+                                      <TooltipTrigger>
+                                        <div className="w-4 flex justify-center items-center">
+                                          <SvgIcon className="w-4 h-4" icon="info" />
+                                        </div>
+                                      </TooltipTrigger>
+                                      <TooltipContent className="max-w-80 text-pretty">
+                                        <p>{i18n._('sys.device_tool.runtime_capture_resolution_hint')}</p>
+                                      </TooltipContent>
+                                    </Tooltip>
                                   </div>
-                                ) : (
-                                  i18n._('common.save')
-                                )}
-                              </Button>
-                            </div>
+                                  <Select
+                                    value={captureResFromStream}
+                                    onValueChange={handleCapResChange}
+                                  >
+                                    <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
+                                      <SelectValue placeholder={i18n._('sys.device_tool.runtime_capture_resolution')} />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="4mp">4MP</SelectItem>
+                                      <SelectItem value="720p">720P</SelectItem>
+                                      <SelectItem value="1080p">1080P</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                                <Separator className="my-2" />
+                                <div className="flex justify-between gap-2 flex-1 pr-0">
+                                  <Label className="text-sm text-text-primary shrink-0">
+                                    {i18n._('sys.device_tool.runtime_capture_skip_frames')}
+                                  </Label>
+                                  <NumberField
+                                    className="w-24 text-right"
+                                    min={0}
+                                    max={30}
+                                    value={runtimeCap.runtime_capture_skip_frames}
+                                    onCommit={(v: number) => setRuntimeCap(p => ({
+                                      ...p,
+                                      runtime_capture_skip_frames: v,
+                                    }))}
+                                  />
+                                </div>
+                                <Separator className="my-2" />
+                                <div className="flex justify-between gap-2 flex-1 pr-0">
+                                  <Label className="text-sm text-text-primary shrink-0">
+                                    {i18n._('sys.device_tool.runtime_capture_jpeg_quality')}
+                                  </Label>
+                                  <NumberField
+                                    className="w-24 text-right"
+                                    min={1}
+                                    max={100}
+                                    value={runtimeCap.runtime_capture_jpeg_quality}
+                                    onCommit={(v: number) => setRuntimeCap(p => ({
+                                      ...p,
+                                      runtime_capture_jpeg_quality: v,
+                                    }))}
+                                  />
+                                </div>
+                                <div className="flex justify-end mt-4">
+                                  <Button
+                                    variant="primary"
+                                    disabled={runtimeCapSaving}
+                                    onClick={handleRuntimeCapSave}
+                                  >
+                                    {runtimeCapSaving ? (
+                                      <div className="w-full h-full flex items-center justify-center">
+                                        <div
+                                          className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
+                                          aria-label="loading"
+                                        />
+                                      </div>
+                                    ) : (
+                                      i18n._('common.save')
+                                    )}
+                                  </Button>
+                                </div>
+                              </div>
+                            )}
                           </div>
                           {/* Confirm dialog: changing the capture resolution
                            * switches the stream resolution with it */}

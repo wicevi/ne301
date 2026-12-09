@@ -94,29 +94,31 @@ const PIR_WINDOW_SECONDS = [2, 4, 6, 8] as const;
 // Ignore-time register 0-15 -> actual seconds 0.5..8.0 (0.5 + 0.5*reg)
 const pirIgnoreSeconds = (reg: number) => 0.5 + 0.5 * reg;
 
-// Quick presets - register values from the sensor vendor's recommended
-// engineering table (theoretical starting points, to be tuned by field tests).
-// sens = SENS register, pulse = actual pulse count (1-4), window = seconds.
-/* Four scenarios matching the approved product prototype. SENS register
- * values converted with the PROTOTYPE's mapping (>=50%: 60-(p-50), <50%:
- * 255-(p/50)*195): 80%→30, 50%→60, 88%→22, 70%→40. pulse = actual pulse
- * count (1-4), window = seconds, ignore = cooldown seconds. */
+/* Four field-tuned presets. sens = SENS register (UI% via sensUiToReg:
+ * 40%→77, 35%→82, 50%→66, 75%→38). pulse = count (1-4), window/ignore =
+ * seconds, distM = estimated max detection range shown only while the
+ * live config still matches that preset. */
 const PIR_PRESETS = [
-  { key: 'indoor', sens: 30, pulse: 2, window: 2, ignore: 4 },
-  { key: 'outdoor', sens: 60, pulse: 3, window: 2, ignore: 6 },
-  { key: 'fast', sens: 22, pulse: 1, window: 2, ignore: 3 },
-  { key: 'power', sens: 40, pulse: 2, window: 2, ignore: 8 },
+  { key: 'outdoor', sens: 77, pulse: 2, window: 4, ignore: 4, distM: 5 },
+  { key: 'power', sens: 82, pulse: 2, window: 6, ignore: 8, distM: 5 },
+  { key: 'fast', sens: 66, pulse: 2, window: 4, ignore: 3.5, distM: 6 },
+  { key: 'indoor', sens: 38, pulse: 2, window: 4, ignore: 5, distM: 8 },
 ] as const;
 
-/* Sensitivity tier + estimated detection distance for the hint line under
- * the slider (field estimate, mirroring the vendor's reference table). */
-const sensTierKey = (uiPct: number) => {
-  if (uiPct >= 85) return 'sys.device_tool.sens_tier_ultra';
-  if (uiPct >= 65) return 'sys.device_tool.sens_tier_high';
-  if (uiPct >= 40) return 'sys.device_tool.sens_tier_mid';
-  return 'sys.device_tool.sens_tier_low';
+type PirTriggerLike = {
+  sensitivity_level?: number;
+  pulse_count?: number;
+  window_time_s?: number;
+  ignore_time_s?: number;
+} | null | undefined;
+
+const matchPirPreset = (pir: PirTriggerLike) => {
+  if (!pir) return undefined;
+  return PIR_PRESETS.find(preset => pir.sensitivity_level === preset.sens
+    && pir.pulse_count === preset.pulse
+    && PIR_WINDOW_SECONDS[pir.window_time_s ?? 0] === preset.window
+    && pirIgnoreSeconds(pir.ignore_time_s ?? 0) === preset.ignore);
 };
-const sensEstDistance = (uiPct: number) => 1.5 + (uiPct / 100) * 8.5;
 
 function PIRSkeleton() {
   return (
@@ -172,10 +174,11 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
     pir_trigger: {
       enable: true,
       trigger_type: 'rising_edge',
-      sensitivity_level: 30,
-      ignore_time_s: 7,
-      pulse_count: 1,
-      window_time_s: 0,
+      // Same as PIR_PRESETS[0] (室外抗干扰) / device factory default
+      sensitivity_level: 77,
+      ignore_time_s: 7, // 4.0s
+      pulse_count: 2,
+      window_time_s: 1, // 4s
       disable_in_preview: false,
     },
     timer_trigger: {
@@ -843,12 +846,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                           </Label>
                           <div className="flex flex-wrap gap-2 justify-end">
                             {PIR_PRESETS.map(preset => {
-                              const pir = triggerConfig.pir_trigger;
-                              const active = pir
-                                && pir.sensitivity_level === preset.sens
-                                && pir.pulse_count === preset.pulse
-                                && PIR_WINDOW_SECONDS[pir.window_time_s ?? 0] === preset.window
-                                && pirIgnoreSeconds(pir.ignore_time_s ?? 0) === preset.ignore;
+                              const active = matchPirPreset(triggerConfig.pir_trigger)?.key === preset.key;
                               return (
                                 <Button
                                   key={preset.key}
@@ -880,7 +878,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                             <div className="flex items-center gap-2 flex-1">
                               <Slider
                                 className="flex-1 min-w-16"
-                                value={sensRegToUi(triggerConfig.pir_trigger?.sensitivity_level ?? 30)}
+                                value={sensRegToUi(triggerConfig.pir_trigger?.sensitivity_level ?? 77)}
                                 max={100}
                                 step={1}
                                 min={1}
@@ -900,7 +898,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                                   className="w-16 text-right"
                                   min={1}
                                   max={100}
-                                  value={sensRegToUi(triggerConfig.pir_trigger?.sensitivity_level ?? 30)}
+                                  value={sensRegToUi(triggerConfig.pir_trigger?.sensitivity_level ?? 77)}
                                   onCommit={v => setTriggerConfig({
                                     ...triggerConfig,
                                     pir_trigger: {
@@ -913,17 +911,20 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                               </div>
                             </div>
                           </div>
-                          {/* Tier + estimated range + live SENS register hint */}
+                          {/* Preset tip only when the live config still matches
+                           * a quick preset; custom tweaks show the register alone. */}
                           {(() => {
-                            const reg = sensClamp(triggerConfig.pir_trigger?.sensitivity_level ?? 30);
-                            const uiPct = sensRegToUi(reg);
+                            const reg = sensClamp(triggerConfig.pir_trigger?.sensitivity_level ?? 77);
+                            const matched = matchPirPreset(triggerConfig.pir_trigger);
                             return (
                               <p className="text-xs text-text-secondary self-end flex items-center gap-2">
-                                <span>
-                                  {i18n._(sensTierKey(uiPct))}
-                                  {' · '}
-                                  {i18n._('sys.device_tool.sens_est_dist').replace('{dist}', sensEstDistance(uiPct).toFixed(1))}
-                                </span>
+                                {matched && (
+                                  <span>
+                                    {i18n._(`sys.device_tool.pir_preset_${matched.key}_tip`)}
+                                    {' · '}
+                                    {i18n._('sys.device_tool.sens_est_dist').replace('{dist}', String(matched.distM))}
+                                  </span>
+                                )}
                                 <span className="text-gray-400 font-mono">
                                   {i18n._('sys.device_tool.sens_register_value').replace('{reg}', String(reg))}
                                 </span>
@@ -944,7 +945,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0 justify-start sm:justify-end text-sm text-text-secondary">
                         <span>{i18n._('sys.device_tool.anti_within')}</span>
                         <Select
-                          value={String(PIR_WINDOW_SECONDS[triggerConfig.pir_trigger?.window_time_s ?? 0])}
+                          value={String(PIR_WINDOW_SECONDS[triggerConfig.pir_trigger?.window_time_s ?? 1])}
                           onValueChange={value => setTriggerConfig({
                             ...triggerConfig,
                             pir_trigger: {
@@ -967,7 +968,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                         <span>{i18n._('sys.device_tool.anti_seconds_unit')}</span>
                         <span>{i18n._('sys.device_tool.anti_detect')}</span>
                         <Select
-                          value={String(triggerConfig.pir_trigger?.pulse_count ?? 1)}
+                          value={String(triggerConfig.pir_trigger?.pulse_count ?? 2)}
                           onValueChange={value => setTriggerConfig({
                             ...triggerConfig,
                             pir_trigger: {
@@ -993,45 +994,50 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                     {/* Cooldown (ignore time): pulled out of the advanced
                      * section — it pairs directly with the trigger rhythm
                      * above and is tuned per site. */}
-                    <div className="flex justify-between gap-2 flex-1 pr-0 my-4">
-                      <div className="flex items-center gap-2">
-                        <Label className="text-sm text-text-primary shrink-0">
-                          {i18n._('sys.device_tool.ignore_time')}
-                        </Label>
-                        <Tooltip mbEnhance>
-                          <TooltipTrigger>
-                            <div className="w-4 flex justify-center items-center">
-                              <SvgIcon className="w-4 h-4" icon="info" />
-                            </div>
-                          </TooltipTrigger>
-                          <TooltipContent className="max-w-80 text-pretty">
-                            <p>{i18n._('sys.device_tool.ignore_time_note')}</p>
-                          </TooltipContent>
-                        </Tooltip>
+                    <div className="flex flex-col gap-1 flex-1 pr-0 my-4">
+                      <div className="flex justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Label className="text-sm text-text-primary shrink-0">
+                            {i18n._('sys.device_tool.ignore_time')}
+                          </Label>
+                          <Tooltip mbEnhance>
+                            <TooltipTrigger>
+                              <div className="w-4 flex justify-center items-center">
+                                <SvgIcon className="w-4 h-4" icon="info" />
+                              </div>
+                            </TooltipTrigger>
+                            <TooltipContent className="max-w-80 text-pretty">
+                              <p>{i18n._('sys.device_tool.ignore_time_note')}</p>
+                            </TooltipContent>
+                          </Tooltip>
+                        </div>
+                        <Select
+                          value={String(triggerConfig.pir_trigger?.ignore_time_s ?? 7)}
+                          onValueChange={value => setTriggerConfig({
+                            ...triggerConfig,
+                            pir_trigger: {
+                              ...triggerConfig.pir_trigger,
+                              ignore_time_s: Number(value),
+                            },
+                          })}
+                        >
+                          <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
+                            <SelectValue
+                              placeholder={i18n._('sys.device_tool.trigger_in')}
+                            />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {Array.from({ length: 16 }).map((_, index) => (
+                              <SelectItem key={index} value={index.toString()}>
+                                {pirIgnoreSeconds(index).toFixed(1)}{i18n._('sys.device_tool.anti_seconds_unit')}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
                       </div>
-                      <Select
-                        value={String(triggerConfig.pir_trigger?.ignore_time_s ?? 7)}
-                        onValueChange={value => setTriggerConfig({
-                          ...triggerConfig,
-                          pir_trigger: {
-                            ...triggerConfig.pir_trigger,
-                            ignore_time_s: Number(value),
-                          },
-                        })}
-                      >
-                        <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
-                          <SelectValue
-                            placeholder={i18n._('sys.device_tool.trigger_in')}
-                          />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {Array.from({ length: 16 }).map((_, index) => (
-                            <SelectItem key={index} value={index.toString()}>
-                              {pirIgnoreSeconds(index).toFixed(1)}{i18n._('sys.device_tool.anti_seconds_unit')}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                      <p className="text-xs text-text-secondary self-end">
+                        {i18n._('sys.device_tool.ignore_time_sleep_note')}
+                      </p>
                     </div>
                     {/* Advanced PIR options. Only disable-in-preview is live (a
                      * setting carried over from v4.3.1); the raw SENS register
@@ -1059,7 +1065,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                               className="w-20 text-right"
                               min={10}
                               max={255}
-                              value={triggerConfig.pir_trigger?.sensitivity_level ?? 30}
+                              value={triggerConfig.pir_trigger?.sensitivity_level ?? 77}
                               onCommit={v => setTriggerConfig({
                                 ...triggerConfig,
                                 pir_trigger: {
