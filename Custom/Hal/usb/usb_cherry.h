@@ -93,6 +93,8 @@ int usb_cherry_device_is_inited(void);
 int usb_cherry_device_request_from_client(const char *ip_str);
 /** One-line runtime diagnostics (rx/tx counters, netif ip) for the CLI. */
 void usb_cherry_device_diag(char *buf, int buflen);
+/** Dump usbd+DWC2 when running and unconfigured (manual CLI; no seen gate). */
+void usb_cherry_device_stuck_dump(void);
 
 struct netif;
 /** netif_manager ctrl for the PC-facing "ud" netif (INFO/STATE/INIT/UNINIT). */

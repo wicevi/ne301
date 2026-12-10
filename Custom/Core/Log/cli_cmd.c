@@ -546,10 +546,11 @@ static int usb_cmd(int argc, char* argv[])
             return ret;
         }
         if (strcmp(argv[2], "status") == 0) {
-            char diag[128];
+            char diag[256];
             usb_cherry_device_diag(diag, sizeof(diag));
             LOG_SIMPLE("usb device: %s | %s\r\n",
                        usb_cherry_device_is_inited() ? "running" : "stopped", diag);
+            usb_cherry_device_stuck_dump();
             return 0;
         }
         goto usage;

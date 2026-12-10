@@ -487,14 +487,41 @@ void rndis_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
     }
 
     hdr = (rndis_data_packet_t *)g_rndis_rx_data_buffer;
-    if ((hdr->MessageType != REMOTE_NDIS_PACKET_MSG) || (nbytes < hdr->MessageLength)) {
+    if ((hdr->MessageType != REMOTE_NDIS_PACKET_MSG) ||
+        (nbytes < sizeof(rndis_data_packet_t)) ||
+        (nbytes < hdr->MessageLength)) {
         usbd_rndis_start_read((uint8_t *)g_rndis_rx_data_buffer, g_rndis_rx_total_length);
         return;
     }
 
-    /* Point to the payload and update the message length */
-    g_rndis_rx_data_buffer += hdr->DataOffset + sizeof(rndis_generic_msg_t);
-    g_rndis_rx_data_length = hdr->DataLength;
+    /* DataOffset is from end of MessageType+MessageLength. Windows uses
+     * the fixed header size (36); smaller offsets can pass the buffer
+     * bound yet overflow a single PBUF_POOL unit in eth_rx. */
+    {
+        const uint32_t expect_off =
+            (uint32_t)sizeof(rndis_data_packet_t) - (uint32_t)sizeof(rndis_generic_msg_t);
+        uint32_t payload_off = hdr->DataOffset + (uint32_t)sizeof(rndis_generic_msg_t);
+        if (hdr->DataOffset != expect_off ||
+            payload_off > nbytes ||
+            hdr->DataLength > (nbytes - payload_off) ||
+            (payload_off + hdr->DataLength) > sizeof(g_rndis_rx_buffer)) {
+            /* IRQ path: do not printf every bad frame (blocks EP0). */
+            static uint32_t s_rndis_rx_bad;
+            s_rndis_rx_bad++;
+            if ((s_rndis_rx_bad & 0x3fu) == 1u) {
+                USB_LOG_ERR("rndis rx bad off/len: off=%u dlen=%u nbytes=%u "
+                            "(count=%lu)\r\n",
+                            (unsigned int)hdr->DataOffset,
+                            (unsigned int)hdr->DataLength,
+                            (unsigned int)nbytes,
+                            (unsigned long)s_rndis_rx_bad);
+            }
+            usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
+            return;
+        }
+        g_rndis_rx_data_buffer += payload_off;
+        g_rndis_rx_data_length = hdr->DataLength;
+    }
 
     usbd_rndis_data_recv_done(g_rndis_rx_data_length);
 }
@@ -518,6 +545,8 @@ void rndis_int_in(uint8_t busid, uint8_t ep, uint32_t nbytes)
 
 int usbd_rndis_start_write(uint8_t *buf, uint32_t len)
 {
+    uint16_t mps;
+
     if (!usb_device_is_configured(0)) {
         return -USB_ERR_NOTCONN;
     }
@@ -526,9 +555,19 @@ int usbd_rndis_start_write(uint8_t *buf, uint32_t len)
         return -USB_ERR_BUSY;
     }
 
-    if ((len % usbd_get_ep_mps(0, rndis_ep_data[RNDIS_IN_EP_IDX].ep_addr)) == 0) {
-        /* If the data length is a multiple of the endpoint max packet size, add one byte to indicate the end of the transfer. */
-        len += 1;
+    if (buf == NULL || len == 0) {
+        return -USB_ERR_INVAL;
+    }
+
+    /* MPS-aligned transfers need a short terminating packet. Prefer a
+     * trailing pad byte in-buffer; never DMA one byte past the TX pool. */
+    mps = usbd_get_ep_mps(0, rndis_ep_data[RNDIS_IN_EP_IDX].ep_addr);
+    if (mps != 0 && (len % mps) == 0) {
+        if (buf == g_rndis_tx_buffer && (len + 1u) <= sizeof(g_rndis_tx_buffer)) {
+            len += 1u;
+        } else if (buf != g_rndis_tx_buffer) {
+            len += 1u;
+        }
     }
 
     g_rndis_tx_data_length = len;
@@ -587,8 +626,13 @@ struct pbuf *usbd_rndis_eth_rx(void)
         usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
         return NULL;
     }
-    usb_memcpy(p->payload, (uint8_t *)g_rndis_rx_data_buffer, g_rndis_rx_data_length);
-    p->len = g_rndis_rx_data_length;
+    /* pbuf_take walks the pool chain; a raw memcpy into p->payload would
+     * overflow the first unit when DataLength > PBUF_POOL_BUFSIZE. */
+    if (pbuf_take(p, (uint8_t *)g_rndis_rx_data_buffer, g_rndis_rx_data_length) != ERR_OK) {
+        pbuf_free(p);
+        usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
+        return NULL;
+    }
 
     USB_LOG_DBG("rxlen:%d\r\n", g_rndis_rx_data_length);
     usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
@@ -609,14 +653,31 @@ int usbd_rndis_eth_tx(struct pbuf *p)
         return -USB_ERR_BUSY;
     }
 
-    if (p->tot_len > sizeof(g_rndis_tx_buffer)) {
-        p->tot_len = sizeof(g_rndis_tx_buffer);
-    }
+    /* Payload room only (leave 1 byte so MPS-aligned ZLP pad fits). Do not
+     * cap to sizeof(whole buffer) — that still lets the copy walk past the
+     * end when tot_len is near the limit and a header is prepended. */
+    {
+        uint32_t max_payload = sizeof(g_rndis_tx_buffer) - sizeof(rndis_data_packet_t) - 1u;
+        uint32_t remain;
+        uint32_t copied = 0;
 
-    buffer = (uint8_t *)(g_rndis_tx_buffer + sizeof(rndis_data_packet_t));
-    for (q = p; q != NULL; q = q->next) {
-        usb_memcpy(buffer, q->payload, q->len);
-        buffer += q->len;
+        if (p->tot_len > max_payload) {
+            p->tot_len = max_payload;
+        }
+
+        buffer = (uint8_t *)(g_rndis_tx_buffer + sizeof(rndis_data_packet_t));
+        remain = p->tot_len;
+        for (q = p; q != NULL && remain > 0; q = q->next) {
+            uint32_t n = q->len;
+            if (n > remain) {
+                n = remain;
+            }
+            usb_memcpy(buffer, q->payload, n);
+            buffer += n;
+            remain -= n;
+            copied += n;
+        }
+        p->tot_len = copied;
     }
 
     hdr = (rndis_data_packet_t *)g_rndis_tx_buffer;

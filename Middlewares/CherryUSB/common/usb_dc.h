@@ -214,11 +214,18 @@ void usbd_dwc2_service_out_rearms(uint8_t busid);
 int usbd_dwc2_ep_xfer_pending(uint8_t busid, uint8_t ep);
 
 /**
- * @brief Pulse DCTL.SDIS to force the host to fully re-enumerate
- * @details Thread context only. Used after a reset storm leaves the device
- *          stuck at address 0 / cfg 0 while the host keeps retrying.
+ * @brief Abort an in-flight non-control transfer (thread context).
+ * @details Keeps MPSIZ/USBAEP. Clears software xfer_len so a later
+ *          start_write/start_read can re-arm. Used by the RNDIS TX worker
+ *          when a bulk IN times out so the next frame is not left BUSY forever.
  */
-int usbd_soft_reconnect(uint8_t busid);
+int usbd_dwc2_ep_abort_xfer(uint8_t busid, uint8_t ep);
+
+/**
+ * @brief Dump DWC2 device EP0 / interrupt registers (thread context).
+ * @details For sticky cfg:0 root-cause capture — USBRST vs ENUMDNE vs SETUP.
+ */
+void usbd_dwc2_diag_dump(uint8_t busid);
 
 #ifdef __cplusplus
 }
