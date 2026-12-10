@@ -6,7 +6,7 @@
 [![Version](https://img.shields.io/badge/version-4.3.2-blue)]()
 [![Changelog](https://img.shields.io/badge/changelog-v4.3.2-green)]()
 
-> 📋 **[Change Log](documentation/release/v4.3.2/NE301_v4.3.2_ChangeLog.md)** — see what's new in v4.3.2
+> 📋 **[Change Log](documentation/release/v4.3.2/NE301_v4.3.2_ChangeLog.md)** · **[Release Note](documentation/release/v4.3.2/NE301_v4.3.2_ReleaseNote.md)** · **[USB Flash](documentation/release/v4.3.2/NE301_v4.3.2_USB_Flash_Guide.md)** · **[OTA](documentation/release/v4.3.2/NE301_v4.3.2_OTA_Update_Guide.md)** — v4.3.2-rc1
 
 > High-performance AI vision camera system based on STM32N6570 Discovery Kit, featuring real-time video processing, neural network acceleration, and modern web interface.
 
