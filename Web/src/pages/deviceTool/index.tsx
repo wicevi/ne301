@@ -78,11 +78,12 @@ export default function DeviceTool() {
     stopVideoStreamReq,
     toggleAiReq,
   } = deviceTool;
-  const { getSysClkConfigReq, setSysClkConfigReq, getHardwareInfoReq, setHardwareInfoReq } = hardwareManagement;
+  const { getSysClkConfigReq, setSysClkConfigReq, setHardwareInfoReq } = hardwareManagement;
   const videoRendererInstance = useRef<H264Player | null>(null);
   const { uploadOTAFileReq, reloadModelReq, preCheckReq } = systemApis;
   const { setIsAiInference, setAiStatus, aiStatus } = useAiStatusStore();
   const [curPowerModel, setCurPowerModel] = useState<string>('full_speed');
+  const [powerModeReady, setPowerModeReady] = useState(false);
   /* Collapsible blocks under AI params. Open state follows power mode:
    * low-power → sleep-wake shown+open, stream/runtime closed;
    * full-speed → sleep-wake hidden, stream/runtime open. */
@@ -91,10 +92,11 @@ export default function DeviceTool() {
   const [runtimeCapOpen, setRuntimeCapOpen] = useState(true);
   const isLowPower = curPowerModel !== 'full_speed';
   useEffect(() => {
+    if (!powerModeReady) return;
     setSleepCapOpen(isLowPower);
     setStreamParamsOpen(!isLowPower);
     setRuntimeCapOpen(!isLowPower);
-  }, [isLowPower]);
+  }, [isLowPower, powerModeReady]);
   const handlePowerModelChange = async (value: string) => {
     try {
       await switchPowerModeReq({ mode: value as 'full_speed' | 'low_power' });
@@ -174,19 +176,38 @@ export default function DeviceTool() {
     ai_capture_enable: true,
   });
   const [runtimeCapSaving, setRuntimeCapSaving] = useState(false);
-  const loadRuntimeCapture = async () => {
+  // Sleep-wake (fast) capture params — same GET as runtime (camera/config).
+  const [fastSkipFrames, setFastSkipFrames] = useState(0);
+  const [fastResolution, setFastResolution] = useState(0);
+  const [fastJpegQuality, setFastJpegQuality] = useState(60);
+  const [sleepCapSaving, setSleepCapSaving] = useState(false);
+  const cameraCapLoadedRef = useRef(false);
+  /* One GET /device/camera/config fills both runtime_* and fast_capture_*. */
+  const loadCameraCaptureConfig = async () => {
     try {
       const res = await getRuntimeCaptureReq();
-      const ic = res.data.image_config;
+      const ic = res.data.image_config as RuntimeCaptureConfig & {
+        fast_capture_skip_frames?: number;
+        fast_capture_resolution?: number;
+        fast_capture_jpeg_quality?: number;
+      };
       setRuntimeCap({
         runtime_capture_skip_frames: ic?.runtime_capture_skip_frames ?? 0,
         runtime_capture_jpeg_quality: ic?.runtime_capture_jpeg_quality ?? 60,
         ai_capture_enable: ic?.ai_capture_enable !== false,
       });
+      setFastSkipFrames(typeof ic?.fast_capture_skip_frames === 'number' ? ic.fast_capture_skip_frames : 0);
+      setFastResolution(typeof ic?.fast_capture_resolution === 'number' ? ic.fast_capture_resolution : 0);
+      setFastJpegQuality(typeof ic?.fast_capture_jpeg_quality === 'number' ? ic.fast_capture_jpeg_quality : 60);
     } catch (error) {
-      console.error('loadRuntimeCapture', error);
+      console.error('loadCameraCaptureConfig', error);
     }
   };
+  useEffect(() => {
+    if (!powerModeReady || cameraCapLoadedRef.current) return;
+    cameraCapLoadedRef.current = true;
+    loadCameraCaptureConfig();
+  }, [powerModeReady]);
   const handleRuntimeCapSave = async () => {
     try {
       setRuntimeCapSaving(true);
@@ -200,24 +221,6 @@ export default function DeviceTool() {
       throw error;
     } finally {
       setRuntimeCapSaving(false);
-    }
-  };
-
-  // Sleep-wake (fast) capture params — moved here from capture-settings so
-  // they sit with the other camera knobs on the debug page.
-  const [fastSkipFrames, setFastSkipFrames] = useState(0);
-  const [fastResolution, setFastResolution] = useState(0);
-  const [fastJpegQuality, setFastJpegQuality] = useState(85);
-  const [sleepCapSaving, setSleepCapSaving] = useState(false);
-  const loadSleepCapture = async () => {
-    try {
-      const res = await getHardwareInfoReq();
-      const hw = res.data;
-      setFastSkipFrames(typeof hw.fast_capture_skip_frames === 'number' ? hw.fast_capture_skip_frames : 0);
-      setFastResolution(typeof hw.fast_capture_resolution === 'number' ? hw.fast_capture_resolution : 0);
-      setFastJpegQuality(typeof hw.fast_capture_jpeg_quality === 'number' ? hw.fast_capture_jpeg_quality : 85);
-    } catch (error) {
-      console.error('loadSleepCapture', error);
     }
   };
   const handleSleepCapSave = async () => {
@@ -316,6 +319,8 @@ export default function DeviceTool() {
     } catch (error) {
       console.error('initPowerMode', error);
       throw error;
+    } finally {
+      setPowerModeReady(true);
     }
   };
   const initSysClk = async () => {
@@ -349,8 +354,6 @@ export default function DeviceTool() {
       await Promise.allSettled([
         getAiStatus(),
         loadStreamConfig(),
-        loadRuntimeCapture(),
-        loadSleepCapture(),
         // initTriggerConfig(),
         initPowerMode(),
         getAiParams(),
@@ -432,18 +435,19 @@ export default function DeviceTool() {
     setShowToolGuide(false);
   };
 
-  // Feature guide refs
-  // const aiInferenceRef = useRef<HTMLDivElement>(null)
+  // Feature guide refs — order must match tool-guide steps
+  const previewRef = useRef<HTMLDivElement>(null);
   const currentModelRef = useRef<HTMLDivElement>(null);
-  const patternRef = useRef<HTMLDivElement>(null);
+  const captureParamsRef = useRef<HTMLDivElement>(null);
+  const powerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLDivElement>(null);
   const scollRef = useRef<HTMLDivElement>(null);
-  const refList = [currentModelRef, patternRef, triggerRef];
+  const refList = [previewRef, currentModelRef, captureParamsRef, powerRef, triggerRef];
   return (
     <div ref={scollRef} className="h-full w-full overflow-y-auto">
       {modelUploadLoading && <WifiReloadMask isLoading={modelUploadLoading} loadingText={i18n._('sys.device_tool.upload_model_loading')} />}
       <div className="w-full py-4 px-4 md:px-0  flex justify-center">
-        {showToolGuide && !isLoading && (
+        {showToolGuide && !isLoading && powerModeReady && (
           <ToolGuide
             refList={refList}
             scollRef={scollRef}
@@ -454,7 +458,10 @@ export default function DeviceTool() {
         <Card className="relative min-w-0">
           <CardContent className="sm:w-xl flex flex-col">
 
-            <div className=" bg-gray-100 w-full  aspect-video flex justify-center items-center">
+            <div
+              ref={previewRef}
+              className=" bg-gray-100 w-full  aspect-video flex justify-center items-center"
+            >
               <Player
                 key={playerEpoch}
                 videoUrl={getWebSocketUrl()}
@@ -560,6 +567,8 @@ export default function DeviceTool() {
                               </div>
                             </>
                           )}
+                          {/* Capture / stream blocks — shared guide highlight target */}
+                          <div ref={captureParamsRef}>
                           {/* Sleep-wake capture — only in low-power (hidden in
                            * full-speed); shown ahead of stream/runtime and open
                            * by default when visible. */}
@@ -953,8 +962,9 @@ export default function DeviceTool() {
                               </DialogFooter>
                             </DialogContent>
                           </Dialog>
+                          </div>
                           <Separator className="my-2" />
-                          <div ref={patternRef}>
+                          <div ref={powerRef}>
                             <div className="flex items-center  justify-between">
                               <Label className="text-sm text-text-primary">
                                 {i18n._('sys.device_tool.power')}

@@ -80,6 +80,7 @@
     bool is_started;                       // Service started status
     bool timer_trigger_configured;         // Timer trigger configuration status
     bool timer_trigger_active;             // Timer trigger active status
+    bool pir_runtime_armed;                // Runtime PIR cb armed (chip OK or IO mode)
     
     // U0 module integration
     uint32_t last_wakeup_flag;             // Last wakeup flag from U0
@@ -816,38 +817,34 @@ static aicam_result_t unregister_pir_runtime_callback(void);
         LOG_SVC_DEBUG("[PIRDBG] cfg pir done +%lu ms (ret %d)", (unsigned long)((uint32_t)rtc_get_uptime_ms() - dbg_t0), (int)pir_result);
         if (pir_result != AICAM_OK) {
             LOG_SVC_WARN("Failed to configure PIR sensor after config update: %d", pir_result);
-            /* Config is still saved below and retried at sleep/boot, but the
-             * caller must be able to surface the chip-level failure (the web
-             * UI shows a warning toast). */
+            /* Config is still saved and retried at sleep/boot, but the caller
+             * must be able to surface the chip-level failure (web warning toast).
+             * PIR chip mode: do NOT arm the runtime callback on failure — a
+             * floating INT line would otherwise spam captures. IO mode never
+             * fails here (chip write is skipped). */
             if (pir_apply_failed) {
                 *pir_apply_failed = AICAM_TRUE;
             }
+            (void)unregister_pir_runtime_callback();
+            LOG_SVC_INFO("PIR runtime callback not armed (chip config failed)");
         } else {
             LOG_SVC_INFO("PIR sensor configured after config update");
-        }
 
-        // Register runtime callback if PIR trigger is newly enabled
-        // Also ensure callback is registered if PIR was already enabled (for robustness)
-        if (!pir_was_enabled) {
+            // Arm runtime callback only after successful apply (PIR chip write
+            // or IO no-op). Re-register even if already enabled for robustness.
             pir_result = register_pir_runtime_callback(controller);
             LOG_SVC_DEBUG("[PIRDBG] cb reg done +%lu ms (ret %d)", (unsigned long)((uint32_t)rtc_get_uptime_ms() - dbg_t0), (int)pir_result);
             if (pir_result != AICAM_OK) {
                 LOG_SVC_WARN("Failed to register PIR runtime callback: %d", pir_result);
-            } else {
+            } else if (!pir_was_enabled) {
                 LOG_SVC_INFO("PIR runtime callback registered");
-            }
-        } else {
-            // PIR was already enabled: ensure callback is still registered (re-register for robustness)
-            // This handles cases where callback might have been lost (e.g., u0_module reset)
-            pir_result = register_pir_runtime_callback(controller);
-            if (pir_result != AICAM_OK) {
-                LOG_SVC_WARN("Failed to re-register PIR runtime callback: %d", pir_result);
             } else {
                 LOG_SVC_DEBUG("PIR runtime callback re-registered (was already enabled)");
             }
         }
-    } else {
+    } else if (!config->pir_trigger.enable) {
         // Unregister runtime callback if PIR trigger is disabled
+        // (skip_pir_apply with enable still true must not tear the callback down)
         if (pir_was_enabled) {
             aicam_result_t pir_result = unregister_pir_runtime_callback();
             if (pir_result != AICAM_OK) {
@@ -1806,6 +1803,12 @@ static void pir_value_change_callback(uint32_t pir_value)
         return;
     }
 
+    /* Chip write failed / not yet armed: ignore (IO mode arms without a write). */
+    if (!g_system_service_ctx.pir_runtime_armed) {
+        LOG_SVC_DEBUG("PIR value changed but runtime not armed, ignoring (value: %u)", pir_value);
+        return;
+    }
+
     // Skip PIR runtime capture when preview is active (if configured)
     if (controller->work_config.pir_trigger.disable_in_preview &&
         video_hub_is_initialized() && video_hub_has_subscribers()) {
@@ -1878,9 +1881,11 @@ static aicam_result_t register_pir_runtime_callback(system_controller_t *control
     int ret = u0_module_pir_value_change_cb_register(pir_value_change_callback);
     if (ret != 0) {
         LOG_SVC_ERROR("Failed to register PIR value change callback: %d", ret);
+        g_system_service_ctx.pir_runtime_armed = false;
         return AICAM_ERROR;
     }
-    
+
+    g_system_service_ctx.pir_runtime_armed = true;
     LOG_SVC_INFO("PIR runtime callback registered successfully");
     return AICAM_OK;
 }
@@ -1891,6 +1896,7 @@ static aicam_result_t register_pir_runtime_callback(system_controller_t *control
  */
 static aicam_result_t unregister_pir_runtime_callback(void)
 {
+    g_system_service_ctx.pir_runtime_armed = false;
     int ret = u0_module_pir_value_change_cb_unregister();
     if (ret != 0) {
         LOG_SVC_WARN("Failed to unregister PIR value change callback: %d", ret);
@@ -2595,17 +2601,18 @@ static aicam_result_t prepare_for_sleep(void)
         result = configure_pir_sensor(g_system_service_ctx.controller);
         if (result != AICAM_OK) {
             LOG_SVC_WARN("Failed to initialize PIR sensor on startup: %d", result);
-            // Continue even if PIR initialization fails
+            /* PIR chip write failed: leave runtime callback unarmed. IO mode
+             * returns OK without a chip write, so it still arms below. */
         } else {
             LOG_SVC_INFO("PIR sensor initialized on startup");
-        }
-        
-        // Register PIR value change callback for runtime trigger
-        result = register_pir_runtime_callback(g_system_service_ctx.controller);
-        if (result != AICAM_OK) {
-            LOG_SVC_WARN("Failed to register PIR runtime callback: %d", result);
-        } else {
-            LOG_SVC_INFO("PIR runtime callback registered");
+
+            // Register PIR value change callback for runtime trigger
+            result = register_pir_runtime_callback(g_system_service_ctx.controller);
+            if (result != AICAM_OK) {
+                LOG_SVC_WARN("Failed to register PIR runtime callback: %d", result);
+            } else {
+                LOG_SVC_INFO("PIR runtime callback registered");
+            }
         }
     }
     

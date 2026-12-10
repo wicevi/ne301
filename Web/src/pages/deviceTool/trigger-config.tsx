@@ -20,7 +20,26 @@ import { useLingui } from '@lingui/react';
 import SvgIcon from '@/components/svg-icon';
 import Slider from '@/components/slider';
 import deviceTool, { type PirConfigReq } from '@/services/api/deviceTool';
+import systemApis from '@/services/api/system';
 import { toast } from 'sonner';
+
+/** True when ver (e.g. "0.2.7.6") is strictly greater than minExclusive. */
+function isVersionGreater(ver: string, minExclusive: string): boolean {
+  const parse = (s: string): number[] | null => {
+    const m = s.trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] : null;
+  };
+  const a = parse(ver);
+  const b = parse(minExclusive);
+  if (!a || !b) return false;
+  for (let i = 0; i < 4; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
+/** WakeCore introduced awake weak pull-down after 0.2.7.5 */
+const WAKECORE_PULLDOWN_SINCE = '0.2.7.5';
 
 type TriggerConfigType = {
   pir_trigger: {
@@ -151,6 +170,8 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
   const [PIRLoading, setPIRLoading] = useState(false);
   // Advanced PIR options (disable-in-preview) — collapsed by default.
   const [pirAdvancedOpen, setPirAdvancedOpen] = useState(false);
+  /* null=unknown; fetch only when IO+falling is selected (avoid extra home load). */
+  const [wakeCoreHasPulldown, setWakeCoreHasPulldown] = useState<boolean | null>(null);
   const [savedNextCaptureAt, setSavedNextCaptureAt] = useState<number | null>(
     null
   );
@@ -211,6 +232,29 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
   useEffect(() => {
     getPirConfig();
   }, []);
+
+  /* Lazy: only hit firmware-versions when the tip could show. */
+  useEffect(() => {
+    const needTip = (triggerConfig.pir_trigger?.device_type ?? 'pir') === 'io'
+      && triggerConfig.pir_trigger?.trigger_type === 'falling_edge';
+    if (!needTip || wakeCoreHasPulldown !== null) return;
+
+    let cancelled = false;
+    systemApis.getVersionsReq()
+      .then((res: any) => {
+        if (cancelled) return;
+        const wakecore = res?.data?.wakecore ?? '';
+        setWakeCoreHasPulldown(isVersionGreater(wakecore, WAKECORE_PULLDOWN_SINCE));
+      })
+      .catch(() => {
+        if (!cancelled) setWakeCoreHasPulldown(false);
+      });
+    return () => { cancelled = true; };
+  }, [
+    triggerConfig.pir_trigger?.device_type,
+    triggerConfig.pir_trigger?.trigger_type,
+    wakeCoreHasPulldown,
+  ]);
   const initIntervalCaptureTime = () => {
     if (!triggerConfig.timer_trigger) return;
 
@@ -728,14 +772,14 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
   );
 
   return (
-    <>
+    <div ref={childeRef}>
       {/* Trigger method */}
       <p className="text-sm text-text-primary mb-2 font-semibold">
         {i18n._('sys.device_tool.trigger')}
       </p>
       <Card className="bg-gray-50">
         <CardContent className="">
-          <div ref={childeRef} className="w-full h-full ">
+          <div className="w-full h-full">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Label className="text-sm text-text-primary">
@@ -798,42 +842,50 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                     </div>
                     {/* Plain IO signal: only the wake edge matters */}
                     {(triggerConfig.pir_trigger?.device_type ?? 'pir') === 'io' && (
-                      <div className="flex justify-between gap-2 flex-1 pr-0">
-                        <Label className="text-sm text-text-primary shrink-0">
-                          {i18n._('sys.device_tool.trigger_type')}
-                        </Label>
-                        <Select
-                          value={
-                            triggerConfig.pir_trigger?.trigger_type
-                            || 'rising_edge'
-                          }
-                          onValueChange={value => setTriggerConfig({
-                            ...triggerConfig,
-                            pir_trigger: {
-                              ...triggerConfig.pir_trigger,
-                              trigger_type: value as
-                                | 'rising_edge'
-                                | 'falling_edge'
-                                | 'both_edges'
-                                | 'high_level'
-                                | 'low_level',
-                            },
-                          })}
-                        >
-                          <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
-                            <SelectValue
-                              placeholder={i18n._('sys.device_tool.trigger_in')}
-                            />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="rising_edge">
-                              {i18n._('sys.device_tool.rising_edge')}
-                            </SelectItem>
-                            <SelectItem value="falling_edge">
-                              {i18n._('sys.device_tool.falling_edge')}
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
+                      <div className="flex flex-col gap-2">
+                        <div className="flex justify-between gap-2 flex-1 pr-0">
+                          <Label className="text-sm text-text-primary shrink-0">
+                            {i18n._('sys.device_tool.trigger_type')}
+                          </Label>
+                          <Select
+                            value={
+                              triggerConfig.pir_trigger?.trigger_type
+                              || 'rising_edge'
+                            }
+                            onValueChange={value => setTriggerConfig({
+                              ...triggerConfig,
+                              pir_trigger: {
+                                ...triggerConfig.pir_trigger,
+                                trigger_type: value as
+                                  | 'rising_edge'
+                                  | 'falling_edge'
+                                  | 'both_edges'
+                                  | 'high_level'
+                                  | 'low_level',
+                              },
+                            })}
+                          >
+                            <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 focus-visible:border-transparent">
+                              <SelectValue
+                                placeholder={i18n._('sys.device_tool.trigger_in')}
+                              />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="rising_edge">
+                                {i18n._('sys.device_tool.rising_edge')}
+                              </SelectItem>
+                              <SelectItem value="falling_edge">
+                                {i18n._('sys.device_tool.falling_edge')}
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        {wakeCoreHasPulldown
+                          && triggerConfig.pir_trigger?.trigger_type === 'falling_edge' && (
+                          <div className="p-2 bg-orange-50 border border-orange-100 rounded-md text-xs text-orange-700">
+                            {i18n._('sys.device_tool.pir_io_falling_pulldown_note')}
+                          </div>
+                        )}
                       </div>
                     )}
                     {(triggerConfig.pir_trigger?.device_type ?? 'pir') !== 'io' && (
@@ -1245,6 +1297,6 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
           </div>
         </CardContent>
       </Card>
-    </>
+    </div>
   );
 }
