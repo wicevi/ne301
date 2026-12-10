@@ -629,7 +629,7 @@ void pwr_enter_stop2(uint32_t wakeup_flags, uint32_t switch_bits, pwr_rtc_wakeup
         HAL_NVIC_DisableIRQ(PIR_TRIGGER_EXTI_IRQn);
         GPIO_InitStruct.Pin = PIR_TRIGGER_Pin;
         GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-        GPIO_InitStruct.Pull = GPIO_NOPULL;
+        GPIO_InitStruct.Pull = GPIO_PULLDOWN; /* restore awake default weak pull-down */
         HAL_GPIO_DeInit(PIR_TRIGGER_GPIO_Port, GPIO_InitStruct.Pin);
         HAL_GPIO_Init(PIR_TRIGGER_GPIO_Port, &GPIO_InitStruct);
     }
