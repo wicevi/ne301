@@ -92,6 +92,15 @@ bool ct_prov_assembler_timed_out(const ct_prov_assembler_t *assembler, uint32_t 
     return assembler->active && (uint32_t)(now_ms - assembler->started_ms) >= CTPROV_REASSEMBLY_TIMEOUT_MS;
 }
 
+bool ct_prov_assembler_expire(ct_prov_assembler_t *assembler, uint32_t now_ms)
+{
+    if (!ct_prov_assembler_timed_out(assembler, now_ms)) {
+        return false;
+    }
+    ct_prov_assembler_reset(assembler);
+    return true;
+}
+
 bool ct_prov_slicer_init(ct_prov_slicer_t *slicer, uint8_t kind, uint8_t message_id,
                          const uint8_t *payload, uint16_t len, uint16_t mtu)
 {

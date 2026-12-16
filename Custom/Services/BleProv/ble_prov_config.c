@@ -45,8 +45,12 @@ typedef struct {
     uint8_t mask[4];
 } ble_prov_eth_store_t;
 
+/// @brief One bit per network in a set of networks: 1 << communication_type_t
+#define NETWORK_BIT(type) ((uint32_t)1u << (type))
+
 typedef struct {
     uint32_t sections;
+    uint32_t networks;                ///< the networks of the unit when the request started, NETWORK_BIT per type
     char wifi_ssid[NETIF_SSID_VALUE_SIZE];
     char wifi_password[NETIF_PW_VALUE_SIZE];
     char wifi_bssid[18];
@@ -250,21 +254,43 @@ static void uppercase(char *text)
 
 // ==================== device identity ====================
 
+/// @brief True for "<MODEL>-<6 hex digits>" with the model of this firmware.
+///        device.info.model has to match the prefix of the device name, and
+///        the suffix is what the advertisement reports as the address suffix.
+static bool name_is_this_model(const char *name)
+{
+    static const char prefix[] = BLE_PROV_MODEL_NAME "-";
+    const char *suffix = name + sizeof(prefix) - 1;
+
+    if (strncmp(name, prefix, sizeof(prefix) - 1) != 0) {
+        return false;
+    }
+    for (; *suffix != '\0'; suffix++) {
+        if (!isxdigit((unsigned char)*suffix)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ble_prov_config_device_name(char *out, size_t out_cap)
 {
     device_info_config_t *info = (device_info_config_t *)buffer_calloc(1, sizeof(*info));
-    const char *name = "";
-    const char *mac = "";
+    // Copies of the two fields used below: the block goes back before they are read
+    char name[sizeof(info->device_name)];
+    char mac[sizeof(info->mac_address)];
 
-    out[0] = '\0';
+    name[0] = '\0';
+    mac[0]  = '\0';
+    out[0]  = '\0';
     if (info != NULL) {
         if (json_config_get_device_info_config(info) == AICAM_OK) {
-            name = info->device_name;
-            mac  = info->mac_address;
+            snprintf(name, sizeof(name), "%s", info->device_name);
+            snprintf(mac, sizeof(mac), "%s", info->mac_address);
         }
         buffer_free(info);
     }
-    if (sl_ble_ctprov_name_is_valid(name)) {
+    if (sl_ble_ctprov_name_is_valid(name) && name_is_this_model(name)) {
         strncpy(out, name, out_cap - 1);
         out[out_cap - 1] = '\0';
         return;
@@ -314,6 +340,105 @@ void ble_prov_config_device_info(cJSON *data, ct_prov_result_t *result)
     (void)result;
 }
 
+// ==================== the networks of this unit ====================
+
+/// @brief The networks of the config schema (section 7) and the communication
+///        type behind each.
+static const struct {
+    const char *name;
+    communication_type_t type;
+} k_networks[] = {
+    { "wifi",     COMM_TYPE_WIFI     },
+    { "cellular", COMM_TYPE_CELLULAR },
+    { "halow",    COMM_TYPE_HALOW    },
+    { "ethernet", COMM_TYPE_POE      },
+};
+
+/// @brief The comm section is declared once the unit has this many networks
+///        to use: with one there is nothing to choose.
+#define BLE_PROV_COMM_MIN_NETWORKS 2U
+
+/// @brief Ask the communication service which networks the unit has: it
+///        reports a network as available once the module for it is up,
+///        whatever the build was compiled with.
+/// @return NETWORK_BIT per network; none when the service cannot say.
+///         Asking is not a plain read (it refreshes the service's own view
+///         of its modules), so a request asks once and keeps the answer.
+static uint32_t networks_present(void)
+{
+    communication_type_info_t types[COMM_TYPE_MAX - 1];
+    uint32_t count = 0;
+    uint32_t present = 0;
+
+    if (communication_get_available_modules(types, COMM_TYPE_MAX - 1, &count) != AICAM_OK) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count && i < COMM_TYPE_MAX - 1; i++) {
+        present |= NETWORK_BIT(types[i].type);
+    }
+    return present;
+}
+
+/// @brief Whether the unit has the network.
+static bool network_available(uint32_t present, communication_type_t type)
+{
+    return (present & NETWORK_BIT(type)) != 0;
+}
+
+/// @brief How many networks the unit has.
+static unsigned network_count(uint32_t present)
+{
+    unsigned count = 0;
+
+    for (size_t i = 0; i < sizeof(k_networks) / sizeof(k_networks[0]); i++) {
+        count += network_available(present, k_networks[i].type) ? 1U : 0U;
+    }
+    return count;
+}
+
+/// @brief Whether the unit has networks to choose between, so that a client
+///        can say which one it prefers: the comm section.
+static bool comm_declared(uint32_t present)
+{
+    return network_count(present) >= BLE_PROV_COMM_MIN_NETWORKS;
+}
+
+/// @brief What decides whether the capabilities declare a section, and with
+///        it whether config.set takes the section: the two never differ.
+typedef enum {
+    SEC_GATE_ALWAYS,    ///< a service
+    SEC_GATE_NETWORK,   ///< a network: the unit has it
+    SEC_GATE_COMM,      ///< the choice between the networks
+} section_gate_t;
+
+static bool section_writable(section_gate_t gate, communication_type_t network, uint32_t present)
+{
+    switch (gate) {
+        case SEC_GATE_ALWAYS:
+            return true;
+        case SEC_GATE_NETWORK:
+            return network_available(present, network);
+        case SEC_GATE_COMM:
+            return comm_declared(present);
+        default:
+            return false;
+    }
+}
+
+/// @brief The network of the config schema that goes by this name.
+/// @return false when the name is not one of them, or when the unit does
+///         not have the network.
+static bool network_of(const char *name, communication_type_t *type, uint32_t present)
+{
+    for (size_t i = 0; i < sizeof(k_networks) / sizeof(k_networks[0]); i++) {
+        if (strcmp(k_networks[i].name, name) == 0) {
+            *type = k_networks[i].type;
+            return network_available(present, k_networks[i].type);
+        }
+    }
+    return false;
+}
+
 // ==================== capabilities ====================
 
 static cJSON *add_section(cJSON *sections, const char *name, const char *kind, bool configurable, bool scannable)
@@ -348,19 +473,28 @@ void ble_prov_config_capabilities(cJSON *data, ct_prov_result_t *result)
     cJSON *current = cJSON_AddObjectToObject(data, "current");
     const char *network = NULL;
     communication_type_t type = communication_get_current_type();
+    // The networks of the unit as they are now, asked once for this answer
+    uint32_t present = networks_present();
 
-    add_fields(add_section(sections, "wifi", "network", true, true), "ssid", "password", "bssid", NULL);
-#if NETIF_4G_CAT1_IS_ENABLE
-    add_fields(add_section(sections, "cellular", "network", true, false), "apn", "username", "password", "pin", "auth",
-               "roaming", NULL);
-#endif
-#if NETIF_WIFI_HALOW_IS_ENABLE
-    add_fields(add_section(sections, "halow", "network", true, false), "ssid", "password", "country", NULL);
-#endif
-#if NETIF_ETH_WAN_IS_ENABLE
-    add_fields(add_section(sections, "ethernet", "network", true, false), "ip_mode", "ip", "gateway", "netmask", NULL);
-#endif
-    add_fields(add_section(sections, "comm", "selector", true, false), "type", NULL);
+    // A network is declared when the unit has it. One without its module
+    // is neither declared nor writable.
+    if (network_available(present, COMM_TYPE_WIFI)) {
+        add_fields(add_section(sections, "wifi", "network", true, true), "ssid", "password", "bssid", NULL);
+    }
+    if (network_available(present, COMM_TYPE_CELLULAR)) {
+        add_fields(add_section(sections, "cellular", "network", true, false), "apn", "username", "password", "pin", "auth",
+                   "roaming", NULL);
+    }
+    if (network_available(present, COMM_TYPE_HALOW)) {
+        add_fields(add_section(sections, "halow", "network", true, false), "ssid", "password", "country", NULL);
+    }
+    if (network_available(present, COMM_TYPE_POE)) {
+        add_fields(add_section(sections, "ethernet", "network", true, false), "ip_mode", "ip", "gateway", "netmask", NULL);
+    }
+    if (comm_declared(present)) {
+        // More than one network to use: the unit takes the one the client prefers
+        add_fields(add_section(sections, "comm", "selector", true, false), "type", NULL);
+    }
     add_fields(add_section(sections, "mqtt", "service", true, false), "enable", "host", "port", "client_id", "username",
                "password", "tls", "topic", "qos", NULL);
     add_fields(add_section(sections, "webhook", "service", true, false), "enable", "url", "secret", NULL);
@@ -718,9 +852,9 @@ static ct_prov_err_t validate_comm(const cJSON *section, ct_prov_result_t *resul
     err = get_string(section, "type", "comm", type, sizeof(type), true, sizeof(type) - 1, result);
     if (err != CTPROV_OK) return err;
 
-    g_plan.comm_type = communication_type_from_string(type);
-    if (g_plan.comm_type == COMM_TYPE_NONE) {
-        return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "comm.type '%s' is not a declared network", type);
+    // Only a network of this unit can be switched to
+    if (!network_of(type, &g_plan.comm_type, g_plan.networks)) {
+        return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "comm.type '%s' is not a network of this device", type);
     }
     g_plan.sections |= SEC_COMM;
     return CTPROV_OK;
@@ -871,6 +1005,17 @@ void ble_prov_config_eth_boot_apply(void)
     buffer_free(store);
 }
 
+void ble_prov_config_reset_persisted(void)
+{
+    ble_prov_eth_store_t store;
+
+    // The caller ends every session first: nothing can store the record again
+    (void)storage_nvs_delete(NVS_USER, BLE_PROV_ETH_NVS_KEY);
+    if (storage_nvs_read(NVS_USER, BLE_PROV_ETH_NVS_KEY, &store, sizeof(store)) == (int)sizeof(store)) {
+        LOG_SVC_WARN(LOG_TAG "the Ethernet settings outlived the reset\r\n");
+    }
+}
+
 static aicam_result_t persist_halow(void)
 {
     network_service_config_t *net = (network_service_config_t *)buffer_calloc(1, sizeof(*net));
@@ -983,15 +1128,17 @@ void ble_prov_config_set(const cJSON *sections, cJSON *data, ct_prov_result_t *r
     static const struct {
         const char *name;
         uint32_t bit;
+        section_gate_t gate;                          ///< what the capabilities go by to declare the section
+        communication_type_t network;                 ///< of SEC_GATE_NETWORK
         ct_prov_err_t (*validate)(const cJSON *section, ct_prov_result_t *result);
     } table[] = {
-        { "wifi",     SEC_WIFI,     validate_wifi     },
-        { "cellular", SEC_CELLULAR, validate_cellular },
-        { "halow",    SEC_HALOW,    validate_halow    },
-        { "ethernet", SEC_ETHERNET, validate_ethernet },
-        { "comm",     SEC_COMM,     validate_comm     },
-        { "mqtt",     SEC_MQTT,     validate_mqtt     },
-        { "webhook",  SEC_WEBHOOK,  validate_webhook  },
+        { "wifi",     SEC_WIFI,     SEC_GATE_NETWORK, COMM_TYPE_WIFI,     validate_wifi     },
+        { "cellular", SEC_CELLULAR, SEC_GATE_NETWORK, COMM_TYPE_CELLULAR, validate_cellular },
+        { "halow",    SEC_HALOW,    SEC_GATE_NETWORK, COMM_TYPE_HALOW,    validate_halow    },
+        { "ethernet", SEC_ETHERNET, SEC_GATE_NETWORK, COMM_TYPE_POE,      validate_ethernet },
+        { "comm",     SEC_COMM,     SEC_GATE_COMM,    COMM_TYPE_NONE,     validate_comm     },
+        { "mqtt",     SEC_MQTT,     SEC_GATE_ALWAYS,  COMM_TYPE_NONE,     validate_mqtt     },
+        { "webhook",  SEC_WEBHOOK,  SEC_GATE_ALWAYS,  COMM_TYPE_NONE,     validate_webhook  },
     };
     ct_prov_err_t err = CTPROV_OK;
     aicam_result_t ret = AICAM_OK;
@@ -1005,6 +1152,8 @@ void ble_prov_config_set(const cJSON *sections, cJSON *data, ct_prov_result_t *r
 
     // Pass 1: validate everything into the plan; nothing is written on any failure
     memset(&g_plan, 0, sizeof(g_plan));
+    // The networks of the unit as they are now: one answer for the whole of this request
+    g_plan.networks = networks_present();
     cJSON_ArrayForEach(section, sections) {
         const char *name = (section->string != NULL) ? section->string : "";
         size_t i;
@@ -1016,7 +1165,8 @@ void ble_prov_config_set(const cJSON *sections, cJSON *data, ct_prov_result_t *r
         for (i = 0; i < sizeof(table) / sizeof(table[0]) && strcmp(table[i].name, name) != 0; i++) {
             // find the section
         }
-        if (i >= sizeof(table) / sizeof(table[0])) {
+        // a section the capabilities do not declare is not writable either
+        if (i >= sizeof(table) / sizeof(table[0]) || !section_writable(table[i].gate, table[i].network, g_plan.networks)) {
             err = fail(result, CTPROV_ERR_SECTION_NOT_SUPPORTED, "section '%s' is not configurable on this device", name);
             break;
         }
@@ -1100,6 +1250,7 @@ static void apply_cellular(void)
 
 static void apply_halow(void)
 {
+#if NETIF_WIFI_HALOW_IS_ENABLE
     netif_config_t *cfg = (netif_config_t *)buffer_calloc(1, sizeof(*cfg));
 
     if (cfg == NULL) {
@@ -1117,6 +1268,7 @@ static void apply_halow(void)
         (void)nm_set_netif_cfg(NETIF_NAME_WIFI_HALOW, cfg);
     }
     buffer_free(cfg);
+#endif
 }
 
 void ble_prov_config_apply(void)
@@ -1138,11 +1290,16 @@ void ble_prov_config_apply(void)
     if (present & SEC_ETHERNET) {
         uint8_t ip[4], gw[4], mask[4];
 
-        ipv4_text_to_bytes(g_plan.ethernet.ip, ip);
-        ipv4_text_to_bytes(g_plan.ethernet.gateway, gw);
-        ipv4_text_to_bytes(g_plan.ethernet.netmask, mask);
-        ret = eth_apply_config(g_plan.ethernet.static_ip, ip, gw, mask);
-        LOG_SVC_INFO(LOG_TAG "apply ethernet %s: %d\r\n", g_plan.ethernet.static_ip ? "static" : "dhcp", (int)ret);
+        // The module can be gone by now; the address is kept for when it is back (eth_boot_apply)
+        if (!communication_is_type_available(COMM_TYPE_POE)) {
+            LOG_SVC_INFO(LOG_TAG "PoE module not present; settings apply when it is\r\n");
+        } else {
+            ipv4_text_to_bytes(g_plan.ethernet.ip, ip);
+            ipv4_text_to_bytes(g_plan.ethernet.gateway, gw);
+            ipv4_text_to_bytes(g_plan.ethernet.netmask, mask);
+            ret = eth_apply_config(g_plan.ethernet.static_ip, ip, gw, mask);
+            LOG_SVC_INFO(LOG_TAG "apply ethernet %s: %d\r\n", g_plan.ethernet.static_ip ? "static" : "dhcp", (int)ret);
+        }
     }
     if (present & SEC_MQTT) {
         ret = mqtt_service_reload_config(AICAM_TRUE);
@@ -1152,6 +1309,8 @@ void ble_prov_config_apply(void)
         ret = communication_switch_type(g_plan.comm_type, NULL);
         LOG_SVC_INFO(LOG_TAG "apply comm type %s: %d\r\n", communication_type_to_string(g_plan.comm_type), (int)ret);
     }
+    // The plan is spent, and it held the passwords of the request
+    memset(&g_plan, 0, sizeof(g_plan));
 }
 
 // ==================== config.get ====================

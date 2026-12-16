@@ -3383,7 +3383,10 @@ aicam_result_t device_service_reset_to_factory_defaults(void)
         LOG_SVC_ERROR("Failed to reset JSON config: %d", result);
         return result;
     }
-    
+
+    // The settings the BLE provisioning keeps outside the JSON configuration
+    ble_prov_service_factory_reset();
+
     // 2. Optional: Clear other configuration data
     // clear ai model
     SystemState *state = get_system_state();

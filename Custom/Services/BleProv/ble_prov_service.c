@@ -19,10 +19,13 @@
 #define LOG_TAG "[BLE_PROV] "
 
 #define BLE_PROV_WINDOW_MS           (5U * 60U * 1000U)  ///< advertising stays on this long after a double click
+#define BLE_PROV_WINDOW_MAX_MS       (30U * 60U * 1000U) ///< the window never outlives this, whatever connects
 #define BLE_PROV_RECONNECT_GRACE_MS  (60U * 1000U)       ///< advertising resumes this long after a link drops mid-session
 #define BLE_PROV_SESSION_IDLE_MS     (5U * 60U * 1000U)  ///< a silent link is dropped after this
 #define BLE_PROV_TICK_MS             2000U
 #define BLE_PROV_NWP_READY_WAIT_MS   10000U              ///< double click right after boot: wait for the Wi-Fi chip
+#define BLE_PROV_WORKER_EXIT_WAIT_MS 1000U               ///< a factory reset waits this long for the worker to leave
+#define BLE_PROV_WORKER_EXIT_POLL_MS 50U
 #define BLE_PROV_WRITE_QUEUE_LEN     8U
 #define BLE_PROV_FRAME_MAX           (SL_BLE_GATT_ATT_VALUE_MAX + CTPROV_FRAG_HEADER_SIZE)
 
@@ -69,13 +72,14 @@ static struct {
     bool delivered;         ///< a config.set was stored in this window
     bool close_pending;     ///< session.close answered; drop the link
     bool led_held;
+    uint32_t window_opened_ms;   ///< the window ends at most BLE_PROV_WINDOW_MAX_MS after this
     uint32_t window_deadline;
     uint32_t last_activity;
     uint8_t tx_message_id;
     char name[SL_CTPROV_NAME_MAX_LEN + 1];
     uint32_t wq_head;       ///< consumed by the service thread
     uint32_t wq_tail;       ///< produced by the HAL thread
-    osThreadId_t worker;
+    volatile osThreadId_t worker;   ///< NULL once the worker has left its loop
     osEventFlagsId_t events;
     osTimerId_t timer;
     osSemaphoreId_t apply_sem;
@@ -300,8 +304,11 @@ static void cb_config_set(void *user, const cJSON *sections, cJSON *data, ct_pro
     (void)user;
     ble_prov_config_set(sections, data, result);
     if (result->code == CTPROV_OK) {
-        // Stored: bring it up on the apply thread so this link stays responsive
+        // Stored: bring it up on the apply thread so this link stays responsive.
+        // BUSY is raised here, not by the apply thread: this thread can see the
+        // next request before that thread gets to run.
         g_prov.delivered = true;
+        ble_prov_config_set_applying(true);
         apply_request();
     }
 }
@@ -470,9 +477,10 @@ static void adv_start(void)
 static void window_open(void)
 {
     session_reset();
-    g_prov.delivered       = false;
-    g_prov.window_deadline = (uint32_t)rtc_get_uptime_ms() + BLE_PROV_WINDOW_MS;
-    g_prov.last_activity   = (uint32_t)rtc_get_uptime_ms();
+    g_prov.delivered        = false;
+    g_prov.last_activity    = (uint32_t)rtc_get_uptime_ms();
+    g_prov.window_opened_ms = g_prov.last_activity;
+    g_prov.window_deadline  = g_prov.last_activity + BLE_PROV_WINDOW_MS;
 
     led_take();
     if (ble_prov_prepare()) {
@@ -500,8 +508,8 @@ static void ble_prov_apply_thread(void *argument)
 
     for (;;) {
         osSemaphoreAcquire(g_prov.apply_sem, osWaitForever);
-        ble_prov_config_set_applying(true);
         ble_prov_config_apply();
+        // BUSY was raised by the thread that stored the configuration
         ble_prov_config_set_applying(false);
     }
 }
@@ -517,6 +525,7 @@ static void apply_request(void)
         };
         if (osThreadNew(ble_prov_apply_thread, NULL, &apply_attr) == NULL) {
             LOG_SVC_ERROR(LOG_TAG "apply thread unavailable\r\n");
+            ble_prov_config_set_applying(false);
             return;
         }
         g_prov.apply_thread_started = true;
@@ -540,8 +549,7 @@ static void handle_write(const ble_prov_write_t *item)
     g_prov.state       = PROV_READY;
     g_prov.last_activity = now;
 
-    if (ct_prov_assembler_timed_out(&g_rx, now)) {
-        ct_prov_assembler_reset(&g_rx);
+    if (ct_prov_assembler_expire(&g_rx, now)) {
         send_protocol_error(CTPROV_ERR_INVALID_MESSAGE, "fragment reassembly timeout");
     }
     feed = ct_prov_assembler_feed(&g_rx, item->data, item->len, now, &packet, &reason);
@@ -592,6 +600,20 @@ static void handle_tick(uint32_t now)
 {
     // Keep the device awake and its AP up while the window is open
     web_server_ap_sleep_timer_reset();
+
+    // Every connection moves the deadline out, so that a reconnecting client
+    // is not cut off. This end does not move: whoever keeps connecting, the
+    // window is over this long after the button was pressed.
+    if ((uint32_t)(now - g_prov.window_opened_ms) >= BLE_PROV_WINDOW_MAX_MS) {
+        window_close("open for too long");
+        return;
+    }
+
+    // A client that stopped writing leaves half a packet behind: drop it once
+    // it is past the timeout instead of waiting for its next write
+    if (ct_prov_assembler_expire(&g_rx, now)) {
+        send_protocol_error(CTPROV_ERR_INVALID_MESSAGE, "fragment reassembly timeout");
+    }
 
     if (!sl_ble_gatt_profile_is_valid()) {
         // A recovery path rebooted the Wi-Fi chip: database, callbacks and
@@ -661,6 +683,7 @@ static void ble_prov_worker(void *argument)
             handle_tick((uint32_t)rtc_get_uptime_ms());
         }
     }
+    g_prov.worker = NULL;
 }
 
 static void ble_prov_tick(void *argument)
@@ -735,6 +758,24 @@ aicam_bool_t ble_prov_service_is_active(void)
     return (g_prov.state != PROV_OFF) ? AICAM_TRUE : AICAM_FALSE;
 }
 
+void ble_prov_service_factory_reset(void)
+{
+    uint32_t waited = 0;
+
+    // End any session first. The worker is the only one that stores the
+    // settings, and it may be in the middle of a config.set: wait until it
+    // has left, so that nothing stores them again between here and the restart
+    (void)ble_prov_service_stop();
+    while (g_prov.worker != NULL && waited < BLE_PROV_WORKER_EXIT_WAIT_MS) {
+        osDelay(BLE_PROV_WORKER_EXIT_POLL_MS);
+        waited += BLE_PROV_WORKER_EXIT_POLL_MS;
+    }
+    if (g_prov.worker != NULL) {
+        LOG_SVC_WARN(LOG_TAG "the worker is still busy after %u ms, dropping the settings anyway\r\n", waited);
+    }
+    ble_prov_config_reset_persisted();
+}
+
 aicam_result_t ble_prov_service_init(void *config)
 {
     (void)config;
@@ -800,7 +841,6 @@ aicam_result_t ble_prov_service_stop(void)
     if (g_prov.state != PROV_OFF) {
         window_close("service stopped");
     }
-    g_prov.worker = NULL;
     return AICAM_OK;
 }
 

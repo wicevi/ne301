@@ -147,6 +147,45 @@ static bool ct_prov_is_whitespace(char c)
     return (c == ' ' || c == '\t' || c == '\r' || c == '\n');
 }
 
+/// @brief Deepest container nesting an envelope may use, the outermost object
+///        counted. The protocol needs three (envelope, data, section) and the
+///        golden envelopes stay at five; the JSON parser recurses once per
+///        level on a small worker stack, so a deeper packet is turned away
+///        before it is parsed.
+#define CTPROV_MAX_NESTING 8
+
+/// @brief True when no more than CTPROV_MAX_NESTING containers are open at
+///        once. Brackets inside strings do not count.
+static bool ct_prov_nesting_ok(const uint8_t *request, uint16_t request_len)
+{
+    uint16_t depth = 0;
+    bool in_string = false;
+    bool escaped   = false;
+
+    for (uint16_t i = 0; i < request_len; i++) {
+        char c = (char)request[i];
+
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > CTPROV_MAX_NESTING) {
+                return false;
+            }
+        } else if ((c == '}' || c == ']') && depth > 0) {
+            depth--;
+        }
+    }
+    return true;
+}
+
 static const char *ct_prov_result_op(const char *request_op)
 {
     static char result_op[64];
@@ -196,6 +235,9 @@ uint16_t ct_prov_dispatch_request(ct_prov_session_t *session, const ct_prov_back
 
     if (request_len >= 3 && request[0] == 0xEF && request[1] == 0xBB && request[2] == 0xBF) {
         return ct_prov_render_event(session, CTPROV_ERR_INVALID_MESSAGE, "byte order mark is forbidden", out, out_cap);
+    }
+    if (!ct_prov_nesting_ok(request, request_len)) {
+        return ct_prov_render_event(session, CTPROV_ERR_INVALID_MESSAGE, "nesting is deeper than 8 levels", out, out_cap);
     }
     root = cJSON_ParseWithLengthOpts((const char *)request, request_len, &parse_end, 0);
     if (root == NULL) {

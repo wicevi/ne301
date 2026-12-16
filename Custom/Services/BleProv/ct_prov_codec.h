@@ -68,6 +68,13 @@ ct_prov_feed_result_t ct_prov_assembler_feed(ct_prov_assembler_t *assembler, con
 /// @brief True when an incomplete assembly is older than CTPROV_REASSEMBLY_TIMEOUT_MS
 bool ct_prov_assembler_timed_out(const ct_prov_assembler_t *assembler, uint32_t now_ms);
 
+/// @brief Drop an incomplete assembly once it is older than the timeout.
+///        Call it with every tick of the link as well as before every
+///        fragment: a client that stops writing must not hold the buffer
+///        until its next write.
+/// @return true when a timed-out assembly was dropped
+bool ct_prov_assembler_expire(ct_prov_assembler_t *assembler, uint32_t now_ms);
+
 typedef struct {
     const uint8_t *payload;
     uint16_t len;

@@ -77,6 +77,16 @@ jobs:
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           echo "Build matrix: $MATRIX"
 
+  host-tests:
+    name: Host unit tests (CT-Prov BLE server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Run the host tests
+        run: Custom/Services/BleProv/host_tests/run.sh
+
   build:
     name: Build Firmware (STEdgeAI ${{ matrix.stedgeai_variant }})
     needs: setup
