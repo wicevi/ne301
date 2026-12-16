@@ -36,7 +36,8 @@
 // usable for Just Works provisioning security anyway.
 #define SL_BLE_GATT_SMP_AUTHREQ_BONDING             0x02
 #define SL_BLE_GATT_SMP_KEY_SIZE                    16
-#define SL_BLE_GATT_SMP_KEY_DIST_ENC_ID             0x03    // EncKey | IdKey
+// Match NE101: distribute LTKs for bonding, without IRK or identity addresses.
+#define SL_BLE_GATT_SMP_KEY_DIST_ENC                0x01    // EncKey
 
 // rsi_ble_ltk_req_reply() reply_type: BIT(0) positive, BIT(1) unauthenticated
 // LTK/STK-based encryption, BIT(2) authenticated. Just Works bonds answer
@@ -611,13 +612,15 @@ int32_t sl_ble_gatt_profile_create(const sl_ble_gatt_profile_t *profile)
     smp_caps.io_capability         = SL_BLE_GATT_SMP_IO_CAP_NO_INPUT_NO_OUTPUT;
     smp_caps.auth_req              = SL_BLE_GATT_SMP_AUTHREQ_BONDING;
     smp_caps.enc_key_size          = SL_BLE_GATT_SMP_KEY_SIZE;
-    smp_caps.ini_key_distribution  = SL_BLE_GATT_SMP_KEY_DIST_ENC_ID;
-    smp_caps.rsp_key_distribution = SL_BLE_GATT_SMP_KEY_DIST_ENC_ID;
+    smp_caps.ini_key_distribution  = SL_BLE_GATT_SMP_KEY_DIST_ENC;
+    smp_caps.rsp_key_distribution  = SL_BLE_GATT_SMP_KEY_DIST_ENC;
     status = rsi_ble_set_smp_pairing_cap_data(&smp_caps);
     if (status != RSI_SUCCESS) {
         LOG_DRV_ERROR("BLE set smp capabilities failed: %ld\r\n", (long)status);
         return status;
     }
+    LOG_DRV_INFO("BLE SMP key distribution: initiator=0x%02X responder=0x%02X\r\n",
+                 smp_caps.ini_key_distribution, smp_caps.rsp_key_distribution);
 
     memset(&g_gatt.serv, 0, sizeof(g_gatt.serv));
     sl_ble_gatt_uuid128(profile->uuid128, &uuid);

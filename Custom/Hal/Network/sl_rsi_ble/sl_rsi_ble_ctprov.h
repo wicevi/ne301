@@ -7,7 +7,8 @@
 #include <stdbool.h>
 #include "sl_rsi_ble_gatt.h"
 
-/// @brief CT-Prov/1 BLE binding (camthink-ai/NeoLinker, docs/ct-prov-protocol.md):
+/// @brief CT-Prov/1 BLE binding (camthink-ai/NeoLinker, docs/ct-prov-protocol.md;
+///        firmware side: docs/design/ble-ct-prov-server.md):
 ///        GATT profile, Advertising Data, Scan Response and META payload builders.
 ///        The session logic (fragmentation, JSON envelopes, operations) is not
 ///        part of this layer.

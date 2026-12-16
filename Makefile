@@ -484,6 +484,13 @@ rebuild-web: clean-web web
 rebuild-model: clean-model model
 
 ######################################
+# Host unit tests (needs only a host C compiler)
+######################################
+.PHONY: test-host
+test-host:
+	@CC=gcc Custom/Services/BleProv/host_tests/run.sh
+
+######################################
 # Info & Help
 ######################################
 .PHONY: info
@@ -544,6 +551,7 @@ help:
 	@echo "          make erase-chip           # Erase entire chip (WARNING!)"
 	@echo "Clean:    make clean[-fsbl|-app|-web|-model]"
 	@echo "Rebuild:  make rebuild[-fsbl|-app|-web|-model]"
+	@echo "Tests:    make test-host  # Host unit tests of the CT-Prov BLE server (needs only gcc)"
 	@echo ""
 	@echo "Examples:"
 	@echo "  make              # Build all"
