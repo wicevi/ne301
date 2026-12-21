@@ -1038,6 +1038,9 @@ sl_status_t sl_net_wifi_client_init(sl_net_interface_t interface,
 sl_status_t sl_net_wifi_client_deinit(sl_net_interface_t interface)
 {
     UNUSED_PARAMETER(interface);
+#if IS_ENABLE_BLE
+    sl_ble_gatt_quiesce_before_nwp_deinit(true);
+#endif
     return sl_wifi_deinit();
 }
 /// @brief Activate client link
@@ -1392,6 +1395,9 @@ int sl_net_client_netif_init(void)
     sl_net_apply_factory_mac();
 
     // do {
+#if IS_ENABLE_BLE
+        bool was_init = sl_si91x_is_device_initialized();
+#endif
         status = sl_net_init(SL_NET_WIFI_CLIENT_INTERFACE, &device_configuration, NULL, NULL);
     // } while (status != SL_STATUS_OK && init_try_times++ < 3);
     if (status != SL_STATUS_OK && status != SL_STATUS_ALREADY_INITIALIZED) {
@@ -1402,7 +1408,7 @@ int sl_net_client_netif_init(void)
         return status;
     }
 #if IS_ENABLE_BLE
-    if (status == SL_STATUS_OK) {
+    if (!was_init && status == SL_STATUS_OK) {
         sl_ble_gatt_profile_invalidate();   // a fresh NWP boot carries an empty GATT database
     }
 #endif
@@ -2038,6 +2044,9 @@ sl_status_t sl_net_wifi_ap_init(sl_net_interface_t interface,
 sl_status_t sl_net_wifi_ap_deinit(sl_net_interface_t interface)
 {
     UNUSED_PARAMETER(interface);
+#if IS_ENABLE_BLE
+    sl_ble_gatt_quiesce_before_nwp_deinit(true);
+#endif
     return sl_wifi_deinit();
 }
 /// @brief AP activation function implementation provided for SL SDK calls
@@ -2391,6 +2400,9 @@ int sl_net_ap_netif_init(void)
     sl_net_apply_factory_mac();
 
     // do {
+#if IS_ENABLE_BLE
+        bool was_init = sl_si91x_is_device_initialized();
+#endif
         status = sl_net_init(SL_NET_WIFI_AP_INTERFACE, &device_configuration, NULL, NULL);
     // } while (status != SL_STATUS_OK && init_try_times++ < 3);
     if (status != SL_STATUS_OK && status != SL_STATUS_ALREADY_INITIALIZED) {
@@ -2401,7 +2413,7 @@ int sl_net_ap_netif_init(void)
         return status;
     }
 #if IS_ENABLE_BLE
-    if (status == SL_STATUS_OK) {
+    if (!was_init && status == SL_STATUS_OK) {
         sl_ble_gatt_profile_invalidate();   // a fresh NWP boot carries an empty GATT database
     }
 #endif
@@ -2725,6 +2737,11 @@ void sl_net_thread(void *arg)
                 sta_ret = -1;
                 ap_ret = -1;
                 osMutexAcquire(sl_net_mutex, osWaitForever);
+#if IS_ENABLE_BLE
+                // Recovery runs when the NWP/bus is unresponsive: stop accepting
+                // BLE commands immediately without issuing blocking SPI calls.
+                sl_ble_gatt_quiesce_before_nwp_deinit(false);
+#endif
                 sl_net_ap_netif_deinit();
                 sl_net_client_netif_deinit(); 
                 osMutexRelease(sl_net_mutex);
@@ -3219,6 +3236,7 @@ int sl_net_netif_romote_wakeup_mode_ctrl(sl_net_wakeup_mode_t wakeup_mode)
                     LOG_DRV_ERROR("Failed to init BLE: 0x%lX\r\n", status);
                     break;
                 }
+                sl_ble_gatt_profile_invalidate();
 #else
                 status = SL_STATUS_NOT_SUPPORTED;
 #endif
@@ -3231,6 +3249,7 @@ int sl_net_netif_romote_wakeup_mode_ctrl(sl_net_wakeup_mode_t wakeup_mode)
                 status = sl_net_deinit(SL_NET_WIFI_CLIENT_INTERFACE);
             } else if (remote_wakeup_mode == WAKEUP_MODE_BLE) {
 #if IS_ENABLE_BLE
+                sl_ble_gatt_quiesce_before_nwp_deinit(true);
                 status = sl_wifi_deinit();
 #else
                 status = SL_STATUS_NOT_SUPPORTED;

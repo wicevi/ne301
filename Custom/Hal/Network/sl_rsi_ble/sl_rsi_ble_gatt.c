@@ -1,11 +1,14 @@
 #ifdef SLI_SI91X_ENABLE_BLE
+#include <stdint.h>
 #include <string.h>
 // ble_config.h must precede rsi_ble_common_config.h: the latter's defaults are
 // #ifndef-guarded, the former's are not (same order as the SDK's rsi_bt_ble.c)
 #include "ble_config.h"
 #include "Log/debug.h"
 #include "rsi_common.h"
+#include "rsi_common_apis.h"
 #include "sl_constants.h"
+#include "sl_utility.h"
 #include "rsi_ble_apis.h"
 #include "rsi_ble.h"
 #include "rsi_bt_common.h"
@@ -47,17 +50,22 @@
 #define SL_BLE_GATT_LTK_REPLY_UNAUTH               0x03
 #define SL_BLE_GATT_ENCRYPT_ENABLED                 0x01
 
-// Events handed from the SDK event thread to the HAL worker
-#define SL_BLE_GATT_EVT_CONNECT        0x0001
-#define SL_BLE_GATT_EVT_DISCONNECT     0x0002
-#define SL_BLE_GATT_EVT_SMP_RESPONSE   0x0004  ///< the peer sent its pairing request
-#define SL_BLE_GATT_EVT_LTK_REQUEST    0x0008
-#define SL_BLE_GATT_EVT_ENCRYPT        0x0010
-#define SL_BLE_GATT_EVT_SMP_FAILED     0x0020
-#define SL_BLE_GATT_EVT_WRITE          0x0040
-#define SL_BLE_GATT_EVT_READ           0x0080
-#define SL_BLE_GATT_EVT_BOND_RECYCLE   0x0100
-#define SL_BLE_GATT_EVT_ALL            0x01FF
+// Events handed in strict FIFO order from the SDK event thread and timer to the
+// HAL worker through a pool of message slots (4-byte index tokens in ThreadX
+// queues, since ThreadX tx_queue_create caps message size at 64 bytes).
+typedef enum {
+    SL_BLE_GATT_MSG_CONNECT = 1,
+    SL_BLE_GATT_MSG_DISCONNECT,
+    SL_BLE_GATT_MSG_SMP_RESPONSE,     ///< the peer sent its pairing request
+    SL_BLE_GATT_MSG_LTK_REQUEST,
+    SL_BLE_GATT_MSG_SECURITY_KEYS,
+    SL_BLE_GATT_MSG_ENCRYPT,
+    SL_BLE_GATT_MSG_SMP_FAILED,
+    SL_BLE_GATT_MSG_MTU,
+    SL_BLE_GATT_MSG_WRITE,
+    SL_BLE_GATT_MSG_READ,
+    SL_BLE_GATT_MSG_BOND_RECYCLE,
+} sl_ble_gatt_msg_type_t;
 
 // The pairing ceremony link is encrypted with the short-term key, which the
 // NWP does not accept for SEC_MODE_1_LEVEL_2 attributes, and Windows keeps
@@ -72,10 +80,10 @@
 // rsi_driver_process_bt_resp_handler() both releases the sync semaphore and
 // runs the event callbacks on the same RX thread, so a blocking call from a
 // callback deadlocks until the semaphore's ~30 s timeout - every later event
-// (write fragments, next read) waits behind it and the client times out. Read
-// and write events are therefore copied into slots and handled on the HAL
-// worker, like the official examples do (event -> flag -> application task).
-#define SL_BLE_GATT_WRITE_QUEUE_LEN    4       ///< writes with response are sequential, 4 is generous
+// (write fragments, next read) waits behind it and the client times out. All
+// SDK events are therefore copied into FIFO queue slots and handled on the HAL
+// worker.
+#define SL_BLE_GATT_MSG_QUEUE_LEN      20
 
 // Security request policy, from the Windows 11 + NWP 2.17.6 experiments:
 // - a new peer is asked to secure the link right when it connects. Clients
@@ -88,45 +96,71 @@
 // - nothing follows a pairing the peer ran itself: a second request then
 //   makes Windows start a fresh non-bonded pairing that fails.
 
-#define SL_BLE_GATT_WORKER_STACK_SIZE  (1024 * 4)
+#define SL_BLE_GATT_WORKER_STACK_SIZE  (1024 * 8)
+
+typedef struct {
+    sl_ble_gatt_msg_type_t type;
+    union {
+        struct {
+            uint8_t dev_addr[RSI_DEV_ADDR_LEN];
+            uint16_t status;
+        } connect;
+        struct {
+            uint8_t dev_addr[RSI_DEV_ADDR_LEN];
+            uint16_t reason;
+        } disconnect;
+        struct {
+            uint8_t dev_addr[RSI_DEV_ADDR_LEN];
+        } smp_resp;
+        rsi_bt_event_le_ltk_request_t ltk_request;
+        rsi_bt_event_le_security_keys_t security_keys;
+        struct {
+            rsi_bt_event_encryption_enabled_t enc;
+            uint16_t status;
+        } encrypt;
+        struct {
+            uint16_t status;
+        } smp_failed;
+        struct {
+            uint8_t dev_addr[RSI_DEV_ADDR_LEN];
+            uint16_t mtu_size;
+        } mtu;
+        rsi_ble_event_write_t write_event;
+        rsi_ble_read_req_t read_req;
+        struct {
+            uint32_t conn_gen;
+        } bond_recycle;
+    } u;
+} sl_ble_gatt_msg_t;
 
 typedef struct {
     const sl_ble_gatt_cbs_t *cbs;
     sl_ble_gatt_profile_t profile;
     rsi_ble_resp_add_serv_t serv;
-    bool profile_valid;
-    bool advertising;
-    bool connected;
-    bool encrypted;
+    volatile bool profile_valid;
+    volatile bool advertising;
+    volatile bool connected;
+    volatile bool encrypted;
     bool peer_bonded;             ///< pairing keys were stored when the peer connected
     uint8_t peer_addr[RSI_DEV_ADDR_LEN];
-    uint16_t mtu;
+    volatile uint16_t mtu;
+    volatile uint32_t conn_gen;   ///< bumped on every connect/disconnect/quiesce
+    volatile uint32_t recycle_gen;
+    volatile bool worker_in_cmd;
 
     osThreadId_t worker;
-    osEventFlagsId_t events;
+    osMessageQueueId_t free_q;
+    osMessageQueueId_t work_q;
     osTimerId_t bond_recycle_timer;
 
-    // One slot per event, written by the SDK event thread and consumed by the
-    // worker. Each event type is strictly sequential on a single link, so a
-    // slot never has to hold more than the latest occurrence.
-    uint8_t connect_addr[RSI_DEV_ADDR_LEN];
-    uint16_t connect_status;
-    uint8_t disconnect_addr[RSI_DEV_ADDR_LEN];
-    uint16_t disconnect_reason;
-    uint8_t pair_addr[RSI_DEV_ADDR_LEN];
-    rsi_ble_read_req_t read_req;                       ///< one ATT read is outstanding at a time
-    rsi_ble_event_write_t write_queue[SL_BLE_GATT_WRITE_QUEUE_LEN];
-    uint8_t wq_head;                                   ///< next entry the worker takes
-    uint8_t wq_tail;                                   ///< next free entry
-    rsi_bt_event_le_ltk_request_t ltk_request;
-    rsi_bt_event_encryption_enabled_t encrypt;
-    uint16_t encrypt_status;
     rsi_bt_event_le_security_keys_t security_keys;
-    uint16_t smp_fail_status;
 } sl_ble_gatt_state_t;
 
 static sl_ble_gatt_state_t g_gatt = {0};
 
+static sl_ble_gatt_msg_t g_gatt_msg_pool[SL_BLE_GATT_MSG_QUEUE_LEN] ALIGN_32 IN_PSRAM;
+static uint32_t g_gatt_free_q_mem[SL_BLE_GATT_MSG_QUEUE_LEN] ALIGN_32 IN_PSRAM;
+static uint32_t g_gatt_work_q_mem[SL_BLE_GATT_MSG_QUEUE_LEN] ALIGN_32 IN_PSRAM;
 static uint8_t g_gatt_worker_stack[SL_BLE_GATT_WORKER_STACK_SIZE] ALIGN_32 IN_PSRAM;
 static const osThreadAttr_t g_gatt_worker_attr = {
     .name = "bleGatt",
@@ -134,6 +168,19 @@ static const osThreadAttr_t g_gatt_worker_attr = {
     .stack_mem = g_gatt_worker_stack,
     .stack_size = sizeof(g_gatt_worker_stack),
 };
+
+static sl_ble_gatt_char_t *sl_ble_gatt_char_by_handle(uint16_t handle)
+{
+    if (!g_gatt.profile_valid) {
+        return NULL;
+    }
+    for (uint8_t i = 0; i < g_gatt.profile.char_count; i++) {
+        if (g_gatt.profile.chars[i].handle == handle) {
+            return &g_gatt.profile.chars[i];
+        }
+    }
+    return NULL;
+}
 
 static sl_ble_gatt_char_t *sl_ble_gatt_char_by_cccd_handle(uint16_t handle)
 {
@@ -148,13 +195,53 @@ static sl_ble_gatt_char_t *sl_ble_gatt_char_by_cccd_handle(uint16_t handle)
     return NULL;
 }
 
-// ==================== SDK event thread: copy into the slots ====================
+static sl_ble_gatt_msg_t *sl_ble_gatt_msg_alloc(uint32_t *out_idx)
+{
+    if (g_gatt.free_q == NULL) {
+        return NULL;
+    }
+    if (osMessageQueueGet(g_gatt.free_q, out_idx, NULL, 0) != osOK) {
+        return NULL;
+    }
+    return &g_gatt_msg_pool[*out_idx];
+}
+
+static void sl_ble_gatt_msg_post(uint32_t idx)
+{
+    if (g_gatt.work_q == NULL || osMessageQueuePut(g_gatt.work_q, &idx, 0, 0) != osOK) {
+        if (g_gatt.free_q != NULL) {
+            (void)osMessageQueuePut(g_gatt.free_q, &idx, 0, 0);
+        }
+    }
+}
+
+static void sl_ble_gatt_queue_drain(void)
+{
+    uint32_t idx;
+
+    if (g_gatt.work_q == NULL || g_gatt.free_q == NULL) {
+        return;
+    }
+    while (osMessageQueueGet(g_gatt.work_q, &idx, NULL, 0) == osOK) {
+        (void)osMessageQueuePut(g_gatt.free_q, &idx, 0, 0);
+    }
+}
+
+// ==================== SDK event thread: enqueue into FIFO ====================
 
 static void sl_ble_gatt_queue_connect(const uint8_t dev_addr[RSI_DEV_ADDR_LEN], uint16_t status)
 {
-    memcpy(g_gatt.connect_addr, dev_addr, RSI_DEV_ADDR_LEN);
-    g_gatt.connect_status = status;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_CONNECT);
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, connect dropped\r\n");
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_CONNECT;
+    memcpy(msg->u.connect.dev_addr, dev_addr, RSI_DEV_ADDR_LEN);
+    msg->u.connect.status = status;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_connect_cb(rsi_ble_event_conn_status_t *conn_status)
@@ -165,8 +252,8 @@ static void sl_ble_gatt_connect_cb(rsi_ble_event_conn_status_t *conn_status)
 static void sl_ble_gatt_enhanced_connect_cb(rsi_ble_event_enhance_conn_status_t *conn_status)
 {
     // CONN_STATUS and ENHANCE_CONN_STATUS can both report the same link; the
-    // worker drops the second report.
-    if (g_gatt.connected) {
+    // worker also deduplicates by peer address if both queue back-to-back.
+    if (g_gatt.connected && memcmp(g_gatt.peer_addr, conn_status->dev_addr, RSI_DEV_ADDR_LEN) == 0) {
         return;
     }
     sl_ble_gatt_queue_connect(conn_status->dev_addr, conn_status->status);
@@ -174,43 +261,68 @@ static void sl_ble_gatt_enhanced_connect_cb(rsi_ble_event_enhance_conn_status_t 
 
 static void sl_ble_gatt_disconnect_cb(rsi_ble_event_disconnect_t *disconnect, uint16_t reason)
 {
-    memcpy(g_gatt.disconnect_addr, disconnect->dev_addr, RSI_DEV_ADDR_LEN);
-    g_gatt.disconnect_reason = reason;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_DISCONNECT);
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, disconnect dropped\r\n");
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_DISCONNECT;
+    memcpy(msg->u.disconnect.dev_addr, disconnect->dev_addr, RSI_DEV_ADDR_LEN);
+    msg->u.disconnect.reason = reason;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_write_cb(uint16_t event_id, rsi_ble_event_write_t *write_event)
 {
-    // SDK event thread: park the event, the worker runs the callbacks
-    uint8_t next = (uint8_t)((g_gatt.wq_tail + 1) % SL_BLE_GATT_WRITE_QUEUE_LEN);
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
 
-    if (next == g_gatt.wq_head) {
-        LOG_DRV_WARN("BLE write queue full, event dropped\r\n");
+    (void)event_id;
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, write dropped\r\n");
         return;
     }
-    g_gatt.write_queue[g_gatt.wq_tail] = *write_event;
-    g_gatt.wq_tail = next;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_WRITE);
+    msg->type = SL_BLE_GATT_MSG_WRITE;
+    msg->u.write_event = *write_event;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_read_req_cb(uint16_t event_id, rsi_ble_read_req_t *read_req)
 {
-    // SDK event thread: park the request, the worker runs the callback
-    g_gatt.read_req = *read_req;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_READ);
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
+    (void)event_id;
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, read dropped\r\n");
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_READ;
+    msg->u.read_req = *read_req;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_mtu_cb(rsi_ble_event_mtu_t *mtu)
 {
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
     g_gatt.mtu = mtu->mtu_size;
-    LOG_DRV_INFO("BLE MTU: %u\r\n", g_gatt.mtu);
-    if (g_gatt.cbs && g_gatt.cbs->on_mtu) {
-        g_gatt.cbs->on_mtu(mtu->dev_addr, mtu->mtu_size);
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, mtu callback dropped\r\n");
+        return;
     }
+    msg->type = SL_BLE_GATT_MSG_MTU;
+    memcpy(msg->u.mtu.dev_addr, mtu->dev_addr, RSI_DEV_ADDR_LEN);
+    msg->u.mtu.mtu_size = mtu->mtu_size;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_indicate_confirm_cb(uint16_t event_status, rsi_ble_set_att_resp_t *resp)
 {
+    (void)resp;
     LOG_DRV_DEBUG("BLE indication confirmed: status=0x%X\r\n", event_status);
 }
 
@@ -222,44 +334,83 @@ static void sl_ble_gatt_smp_request_cb(rsi_bt_event_smp_req_t *request)
 
 static void sl_ble_gatt_smp_response_cb(rsi_bt_event_smp_resp_t *response)
 {
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
     // Reported in peripheral mode: the peer's pairing request
-    memcpy(g_gatt.pair_addr, response->dev_addr, RSI_DEV_ADDR_LEN);
     LOG_DRV_INFO("BLE smp pairing request: io_cap=%u oob=%u auth_req=0x%02X\r\n", response->io_cap, response->oob_data,
                  response->auth_req);
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_SMP_RESPONSE);
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, smp response dropped\r\n");
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_SMP_RESPONSE;
+    memcpy(msg->u.smp_resp.dev_addr, response->dev_addr, RSI_DEV_ADDR_LEN);
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_smp_failed_cb(uint16_t status, rsi_bt_event_smp_failed_t *failed)
 {
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
     (void)failed;
-    g_gatt.smp_fail_status = status;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_SMP_FAILED);
+    if (msg == NULL) {
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_SMP_FAILED;
+    msg->u.smp_failed.status = status;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_encrypt_started_cb(uint16_t status, rsi_bt_event_encryption_enabled_t *enc_enabled)
 {
-    memcpy(&g_gatt.encrypt, enc_enabled, sizeof(g_gatt.encrypt));
-    g_gatt.encrypt_status = status;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_ENCRYPT);
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, encrypt event dropped\r\n");
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_ENCRYPT;
+    msg->u.encrypt.enc = *enc_enabled;
+    msg->u.encrypt.status = status;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_ltk_request_cb(rsi_bt_event_le_ltk_request_t *ltk_request)
 {
-    memcpy(&g_gatt.ltk_request, ltk_request, sizeof(g_gatt.ltk_request));
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_LTK_REQUEST);
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
+    if (msg == NULL) {
+        LOG_DRV_WARN("BLE event queue full, ltk request dropped\r\n");
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_LTK_REQUEST;
+    msg->u.ltk_request = *ltk_request;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_security_keys_cb(rsi_bt_event_le_security_keys_t *keys)
 {
-    // Kept for the bond: the peer's IRK is only reported here
-    memcpy(&g_gatt.security_keys, keys, sizeof(g_gatt.security_keys));
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg = sl_ble_gatt_msg_alloc(&idx);
+
+    if (msg == NULL) {
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_SECURITY_KEYS;
+    msg->u.security_keys = *keys;
+    sl_ble_gatt_msg_post(idx);
 }
 
 // ==================== HAL worker thread ====================
 
 /// @brief Ask a new client to secure the link: it starts pairing (or
 ///        re-encrypts, when it kept the bond)
-static void sl_ble_gatt_security_request(void){
+static void sl_ble_gatt_security_request(void)
+{
     int32_t status = rsi_ble_smp_pair_request(g_gatt.peer_addr, SL_BLE_GATT_SMP_IO_CAP_NO_INPUT_NO_OUTPUT, 0);
 
     if (status != RSI_SUCCESS) {
@@ -267,14 +418,22 @@ static void sl_ble_gatt_security_request(void){
     }
 }
 
-static void sl_ble_gatt_handle_connect(void)
+static void sl_ble_gatt_handle_connect(const uint8_t dev_addr[RSI_DEV_ADDR_LEN], uint16_t status)
 {
-    if (g_gatt.connect_status != RSI_SUCCESS) {
-        LOG_DRV_WARN("BLE connect failed: status=0x%X\r\n", g_gatt.connect_status);
+    if (status != RSI_SUCCESS) {
+        LOG_DRV_WARN("BLE connect failed: status=0x%X\r\n", status);
         return;
     }
+    if (g_gatt.connected && memcmp(g_gatt.peer_addr, dev_addr, RSI_DEV_ADDR_LEN) == 0) {
+        LOG_DRV_DEBUG("BLE duplicate connect event ignored\r\n");
+        return;
+    }
+    if (g_gatt.bond_recycle_timer != NULL) {
+        osTimerStop(g_gatt.bond_recycle_timer);
+    }
 
-    memcpy(g_gatt.peer_addr, g_gatt.connect_addr, RSI_DEV_ADDR_LEN);
+    g_gatt.conn_gen++;
+    memcpy(g_gatt.peer_addr, dev_addr, RSI_DEV_ADDR_LEN);
     g_gatt.connected   = true;
     g_gatt.advertising = false;   // connectable advertising ends with the connection
     g_gatt.encrypted   = false;
@@ -297,14 +456,13 @@ static void sl_ble_gatt_handle_connect(void)
     }
 }
 
-static void sl_ble_gatt_handle_encrypt(void)
+static void sl_ble_gatt_handle_encrypt(const rsi_bt_event_encryption_enabled_t *enc, uint16_t encrypt_status)
 {
-    rsi_bt_event_encryption_enabled_t *enc = &g_gatt.encrypt;
     sl_ble_gatt_bond_t bond;
     bool has_ltk = false;
 
-    if ((g_gatt.encrypt_status != RSI_SUCCESS) || !(enc->enabled & SL_BLE_GATT_ENCRYPT_ENABLED)) {
-        LOG_DRV_WARN("BLE encryption failed: status=0x%X enabled=0x%02X\r\n", g_gatt.encrypt_status, enc->enabled);
+    if ((encrypt_status != RSI_SUCCESS) || !(enc->enabled & SL_BLE_GATT_ENCRYPT_ENABLED)) {
+        LOG_DRV_WARN("BLE encryption failed: status=0x%X enabled=0x%02X\r\n", encrypt_status, enc->enabled);
         g_gatt.encrypted = false;
         if (g_gatt.cbs && g_gatt.cbs->on_encrypt) {
             g_gatt.cbs->on_encrypt(enc->dev_addr, false);
@@ -338,16 +496,20 @@ static void sl_ble_gatt_handle_encrypt(void)
     if (!g_gatt.peer_bonded && has_ltk && g_gatt.bond_recycle_timer != NULL) {
         // Fresh bond on this link: drop the STK ceremony link soon, see
         // SL_BLE_GATT_BOND_RECYCLE_MS
+        g_gatt.recycle_gen = g_gatt.conn_gen;
         osTimerStart(g_gatt.bond_recycle_timer, SL_BLE_GATT_BOND_RECYCLE_MS);
     }
 }
 
-static void sl_ble_gatt_handle_write(void)
+static void sl_ble_gatt_handle_write(const rsi_ble_event_write_t *event)
 {
-    rsi_ble_event_write_t *event = &g_gatt.write_queue[g_gatt.wq_head];
-    uint16_t handle               = (uint16_t)(event->handle[0] | ((uint16_t)event->handle[1] << 8));
-    bool with_response            = (event->pkt_type == RSI_BLE_WRITE_REQUEST_EVENT);
-    sl_ble_gatt_char_t *ch        = sl_ble_gatt_char_by_cccd_handle(handle);
+    uint16_t handle        = (uint16_t)(event->handle[0] | ((uint16_t)event->handle[1] << 8));
+    bool with_response     = (event->pkt_type == RSI_BLE_WRITE_REQUEST_EVENT);
+    sl_ble_gatt_char_t *ch = sl_ble_gatt_char_by_cccd_handle(handle);
+
+    if (!g_gatt.connected || memcmp(g_gatt.peer_addr, event->dev_addr, RSI_DEV_ADDR_LEN) != 0) {
+        return;
+    }
 
     if (ch != NULL) {
         bool enabled = (event->length >= 1) && ((event->att_value[0] & SL_BLE_GATT_CCCD_VALUE_MASK) != 0);
@@ -355,18 +517,40 @@ static void sl_ble_gatt_handle_write(void)
         if (g_gatt.cbs && g_gatt.cbs->on_subscribe) {
             g_gatt.cbs->on_subscribe(event->dev_addr, ch->handle, enabled);
         }
-    } else {
-        LOG_DRV_INFO("BLE write: handle=0x%04X type=%u len=%u\r\n", handle, event->pkt_type, event->length);
-        if (g_gatt.cbs && g_gatt.cbs->on_write) {
-            g_gatt.cbs->on_write(event->dev_addr, handle, event->att_value, event->length, with_response);
-        }
+        return;
     }
-    g_gatt.wq_head = (uint8_t)((g_gatt.wq_head + 1) % SL_BLE_GATT_WRITE_QUEUE_LEN);
+
+    // Software defense-in-depth: reject writes to encrypted characteristics on
+    // unencrypted links even if the NWP lets a request through.
+    ch = sl_ble_gatt_char_by_handle(handle);
+    if (ch != NULL && ch->encrypted && !g_gatt.encrypted) {
+        LOG_DRV_WARN("BLE write rejected (unencrypted): handle=0x%04X\r\n", handle);
+        if (with_response) {
+            sl_ble_gatt_write_error(event->dev_addr, handle, SL_BLE_GATT_ATT_ERR_INSUFFICIENT_AUTHEN);
+        }
+        return;
+    }
+
+    LOG_DRV_INFO("BLE write: handle=0x%04X type=%u len=%u\r\n", handle, event->pkt_type, event->length);
+    if (g_gatt.cbs && g_gatt.cbs->on_write) {
+        g_gatt.cbs->on_write(event->dev_addr, handle, event->att_value, event->length, with_response);
+    }
 }
 
-static void sl_ble_gatt_handle_read(void)
+static void sl_ble_gatt_handle_read(const rsi_ble_read_req_t *req)
 {
-    rsi_ble_read_req_t *req = &g_gatt.read_req;
+    sl_ble_gatt_char_t *ch;
+
+    if (!g_gatt.connected || memcmp(g_gatt.peer_addr, req->dev_addr, RSI_DEV_ADDR_LEN) != 0) {
+        return;
+    }
+
+    ch = sl_ble_gatt_char_by_handle(req->handle);
+    if (ch != NULL && ch->encrypted && !g_gatt.encrypted) {
+        LOG_DRV_WARN("BLE read rejected (unencrypted): handle=0x%04X\r\n", req->handle);
+        sl_ble_gatt_read_error(req->dev_addr, req->handle, req->offset, SL_BLE_GATT_ATT_ERR_INSUFFICIENT_AUTHEN);
+        return;
+    }
 
     LOG_DRV_INFO("BLE read: handle=0x%04X offset=%u\r\n", req->handle, req->offset);
     if (g_gatt.cbs && g_gatt.cbs->on_read) {
@@ -374,9 +558,8 @@ static void sl_ble_gatt_handle_read(void)
     }
 }
 
-static void sl_ble_gatt_handle_ltk_request(void)
+static void sl_ble_gatt_handle_ltk_request(const rsi_bt_event_le_ltk_request_t *req)
 {
-    rsi_bt_event_le_ltk_request_t *req = &g_gatt.ltk_request;
     uint8_t ltk[SL_BLE_GATT_LTK_LEN];
     int32_t status;
     bool accept = false;
@@ -386,7 +569,7 @@ static void sl_ble_gatt_handle_ltk_request(void)
         accept = g_gatt.cbs->on_ltk_request(req->dev_addr, req->localediv, req->localrand, ltk);
     }
     LOG_DRV_INFO("BLE ltk request: ediv=0x%04X %s\r\n", req->localediv, accept ? "accepted" : "rejected");
-    status = rsi_ble_ltk_req_reply(req->dev_addr, accept ? SL_BLE_GATT_LTK_REPLY_UNAUTH : 0, ltk);
+    status = rsi_ble_ltk_req_reply((uint8_t *)req->dev_addr, accept ? SL_BLE_GATT_LTK_REPLY_UNAUTH : 0, ltk);
     if (status != RSI_SUCCESS) {
         LOG_DRV_ERROR("BLE ltk reply failed: %ld\r\n", (long)status);
     }
@@ -394,8 +577,17 @@ static void sl_ble_gatt_handle_ltk_request(void)
 
 static void sl_ble_gatt_bond_recycle_cb(void *argument)
 {
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg;
+
     (void)argument;
-    osEventFlagsSet(g_gatt.events, SL_BLE_GATT_EVT_BOND_RECYCLE);
+    msg = sl_ble_gatt_msg_alloc(&idx);
+    if (msg == NULL) {
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_BOND_RECYCLE;
+    msg->u.bond_recycle.conn_gen = g_gatt.recycle_gen;
+    sl_ble_gatt_msg_post(idx);
 }
 
 static void sl_ble_gatt_worker(void *argument)
@@ -403,57 +595,88 @@ static void sl_ble_gatt_worker(void *argument)
     (void)argument;
 
     while (1) {
-        uint32_t flags = osEventFlagsWait(g_gatt.events, SL_BLE_GATT_EVT_ALL, osFlagsWaitAny, osWaitForever);
+        uint32_t idx = 0;
+        if (osMessageQueueGet(g_gatt.work_q, &idx, NULL, osWaitForever) != osOK) {
+            continue;
+        }
+        sl_ble_gatt_msg_t *msg = &g_gatt_msg_pool[idx];
 
-        // Protocol order when several events pile up
-        if (flags & SL_BLE_GATT_EVT_CONNECT) {
-            sl_ble_gatt_handle_connect();
-        }
-        if (flags & SL_BLE_GATT_EVT_SMP_RESPONSE) {
-            int32_t status = rsi_ble_smp_pair_response(g_gatt.pair_addr, SL_BLE_GATT_SMP_IO_CAP_NO_INPUT_NO_OUTPUT, 0);
-            if (status != RSI_SUCCESS) {
-                LOG_DRV_ERROR("BLE smp pair response failed: %ld\r\n", (long)status);
+        g_gatt.worker_in_cmd = true;
+        switch (msg->type) {
+            case SL_BLE_GATT_MSG_CONNECT:
+                sl_ble_gatt_handle_connect(msg->u.connect.dev_addr, msg->u.connect.status);
+                break;
+
+            case SL_BLE_GATT_MSG_SMP_RESPONSE: {
+                int32_t status = rsi_ble_smp_pair_response(msg->u.smp_resp.dev_addr,
+                                                           SL_BLE_GATT_SMP_IO_CAP_NO_INPUT_NO_OUTPUT, 0);
+                if (status != RSI_SUCCESS) {
+                    LOG_DRV_ERROR("BLE smp pair response failed: %ld\r\n", (long)status);
+                }
+                break;
             }
+
+            case SL_BLE_GATT_MSG_LTK_REQUEST:
+                sl_ble_gatt_handle_ltk_request(&msg->u.ltk_request);
+                break;
+
+            case SL_BLE_GATT_MSG_SECURITY_KEYS:
+                g_gatt.security_keys = msg->u.security_keys;
+                break;
+
+            case SL_BLE_GATT_MSG_ENCRYPT:
+                sl_ble_gatt_handle_encrypt(&msg->u.encrypt.enc, msg->u.encrypt.status);
+                break;
+
+            case SL_BLE_GATT_MSG_MTU:
+                LOG_DRV_INFO("BLE MTU: %u\r\n", msg->u.mtu.mtu_size);
+                if (g_gatt.cbs && g_gatt.cbs->on_mtu) {
+                    g_gatt.cbs->on_mtu(msg->u.mtu.dev_addr, msg->u.mtu.mtu_size);
+                }
+                break;
+
+            case SL_BLE_GATT_MSG_WRITE:
+                sl_ble_gatt_handle_write(&msg->u.write_event);
+                break;
+
+            case SL_BLE_GATT_MSG_READ:
+                sl_ble_gatt_handle_read(&msg->u.read_req);
+                break;
+
+            case SL_BLE_GATT_MSG_BOND_RECYCLE:
+                if (g_gatt.connected && g_gatt.conn_gen == msg->u.bond_recycle.conn_gen) {
+                    LOG_DRV_INFO("BLE dropping the pairing link so the client reconnects on a fresh one\r\n");
+                    sl_ble_gatt_disconnect();
+                }
+                break;
+
+            case SL_BLE_GATT_MSG_SMP_FAILED:
+                LOG_DRV_WARN("BLE smp failed: status=0x%X\r\n", msg->u.smp_failed.status);
+                if (g_gatt.cbs && g_gatt.cbs->on_encrypt) {
+                    g_gatt.cbs->on_encrypt(g_gatt.peer_addr, false);
+                }
+                break;
+
+            case SL_BLE_GATT_MSG_DISCONNECT:
+                LOG_DRV_INFO("BLE disconnected: reason=0x%X\r\n", msg->u.disconnect.reason);
+                if (g_gatt.bond_recycle_timer != NULL) {
+                    osTimerStop(g_gatt.bond_recycle_timer);   // the ceremony link is already gone
+                }
+                g_gatt.conn_gen++;
+                g_gatt.connected = false;
+                g_gatt.encrypted = false;
+                g_gatt.mtu       = SL_BLE_GATT_ATT_MTU_DEFAULT;
+                if (g_gatt.cbs && g_gatt.cbs->on_disconnect) {
+                    g_gatt.cbs->on_disconnect(msg->u.disconnect.dev_addr, msg->u.disconnect.reason);
+                }
+                break;
+
+            default:
+                break;
         }
-        if (flags & SL_BLE_GATT_EVT_LTK_REQUEST) {
-            sl_ble_gatt_handle_ltk_request();
-        }
-        if (flags & SL_BLE_GATT_EVT_ENCRYPT) {
-            sl_ble_gatt_handle_encrypt();
-        }
-        if (flags & SL_BLE_GATT_EVT_WRITE) {
-            while (g_gatt.wq_head != g_gatt.wq_tail) {
-                sl_ble_gatt_handle_write();
-            }
-        }
-        if (flags & SL_BLE_GATT_EVT_READ) {
-            sl_ble_gatt_handle_read();
-        }
-        if (flags & SL_BLE_GATT_EVT_BOND_RECYCLE) {
-            if (g_gatt.connected) {
-                LOG_DRV_INFO("BLE dropping the pairing link so the client reconnects on a fresh one\r\n");
-                sl_ble_gatt_disconnect();
-            }
-        }
-        if (flags & SL_BLE_GATT_EVT_SMP_FAILED) {
-            LOG_DRV_WARN("BLE smp failed: status=0x%X\r\n", g_gatt.smp_fail_status);
-            if (g_gatt.cbs && g_gatt.cbs->on_encrypt) {
-                g_gatt.cbs->on_encrypt(g_gatt.peer_addr, false);
-            }
-        }
-        if (flags & SL_BLE_GATT_EVT_DISCONNECT) {
-            LOG_DRV_INFO("BLE disconnected: reason=0x%X\r\n", g_gatt.disconnect_reason);
-            if (g_gatt.bond_recycle_timer != NULL) {
-                osTimerStop(g_gatt.bond_recycle_timer);   // the ceremony link is already gone
-            }
-            g_gatt.connected = false;
-            g_gatt.encrypted = false;
-            g_gatt.mtu       = SL_BLE_GATT_ATT_MTU_DEFAULT;
-            g_gatt.wq_head = g_gatt.wq_tail;    // drop writes parked from the lost link
-            if (g_gatt.cbs && g_gatt.cbs->on_disconnect) {
-                g_gatt.cbs->on_disconnect(g_gatt.disconnect_addr, g_gatt.disconnect_reason);
-            }
-        }
+        g_gatt.worker_in_cmd = false;
+
+        (void)osMessageQueuePut(g_gatt.free_q, &idx, 0, 0);
     }
 }
 
@@ -466,9 +689,28 @@ int32_t sl_ble_gatt_init(const sl_ble_gatt_cbs_t *cbs)
     }
     g_gatt.cbs = cbs;
 
-    if (g_gatt.events == NULL) {
-        g_gatt.events = osEventFlagsNew(NULL);
-        if (g_gatt.events == NULL) {
+    if (g_gatt.free_q == NULL) {
+        static const osMessageQueueAttr_t free_attr = {
+            .name = "bleGattFree",
+            .mq_mem = g_gatt_free_q_mem,
+            .mq_size = sizeof(g_gatt_free_q_mem),
+        };
+        g_gatt.free_q = osMessageQueueNew(SL_BLE_GATT_MSG_QUEUE_LEN, sizeof(uint32_t), &free_attr);
+        if (g_gatt.free_q == NULL) {
+            return RSI_ERROR_IN_OS_OPERATION;
+        }
+        for (uint32_t i = 0; i < SL_BLE_GATT_MSG_QUEUE_LEN; i++) {
+            (void)osMessageQueuePut(g_gatt.free_q, &i, 0, 0);
+        }
+    }
+    if (g_gatt.work_q == NULL) {
+        static const osMessageQueueAttr_t work_attr = {
+            .name = "bleGattWork",
+            .mq_mem = g_gatt_work_q_mem,
+            .mq_size = sizeof(g_gatt_work_q_mem),
+        };
+        g_gatt.work_q = osMessageQueueNew(SL_BLE_GATT_MSG_QUEUE_LEN, sizeof(uint32_t), &work_attr);
+        if (g_gatt.work_q == NULL) {
             return RSI_ERROR_IN_OS_OPERATION;
         }
     }
@@ -640,7 +882,7 @@ int32_t sl_ble_gatt_profile_create(const sl_ble_gatt_profile_t *profile)
         status = sl_ble_gatt_add_declaration(handle, ch->property, (uint16_t)(handle + 1), ch->uuid128);
         if (status != RSI_SUCCESS) {
             LOG_DRV_ERROR("BLE add declaration %u failed: %ld\r\n", i, (long)status);
-            return status;
+            goto fail_cleanup;
         }
         handle++;
 
@@ -649,7 +891,7 @@ int32_t sl_ble_gatt_profile_create(const sl_ble_gatt_profile_t *profile)
                                            ch->encrypted ? SL_BLE_GATT_SEC_ENCRYPTED : SL_BLE_GATT_SEC_OPEN, NULL, 0);
         if (status != RSI_SUCCESS) {
             LOG_DRV_ERROR("BLE add characteristic %u failed: %ld\r\n", i, (long)status);
-            return status;
+            goto fail_cleanup;
         }
         ch->handle = handle;
         handle++;
@@ -668,7 +910,7 @@ int32_t sl_ble_gatt_profile_create(const sl_ble_gatt_profile_t *profile)
                                            SEC_MODE_1_LEVEL_1 | ON_LE_LINK_ONLY, NULL, 2);
         if (status != RSI_SUCCESS) {
             LOG_DRV_ERROR("BLE add cccd %u failed: %ld\r\n", i, (long)status);
-            return status;
+            goto fail_cleanup;
         }
         ch->cccd_handle = handle;
         handle++;
@@ -683,14 +925,68 @@ int32_t sl_ble_gatt_profile_create(const sl_ble_gatt_profile_t *profile)
                      profile->chars[i].encrypted ? "encrypted" : "open");
     }
     return RSI_SUCCESS;
+
+fail_cleanup:
+    if (g_gatt.serv.serv_handler != NULL) {
+        (void)rsi_ble_remove_gatt_service((uint32_t)(uintptr_t)g_gatt.serv.serv_handler);
+        memset(&g_gatt.serv, 0, sizeof(g_gatt.serv));
+    }
+    return status;
 }
 
 void sl_ble_gatt_profile_invalidate(void)
 {
+    if (g_gatt.bond_recycle_timer != NULL) {
+        osTimerStop(g_gatt.bond_recycle_timer);
+    }
+    g_gatt.conn_gen++;
     g_gatt.profile_valid = false;
     g_gatt.connected     = false;
     g_gatt.encrypted     = false;
     g_gatt.advertising   = false;
+    g_gatt.mtu           = SL_BLE_GATT_ATT_MTU_DEFAULT;
+    memset(&g_gatt.serv, 0, sizeof(g_gatt.serv));
+    sl_ble_gatt_queue_drain();
+}
+
+void sl_ble_gatt_profile_remove(void)
+{
+    if (g_gatt.serv.serv_handler != NULL && sl_si91x_is_device_initialized() && rsi_ble_state_is_enabled()) {
+        (void)rsi_ble_remove_gatt_service((uint32_t)(uintptr_t)g_gatt.serv.serv_handler);
+    }
+    sl_ble_gatt_profile_invalidate();
+}
+
+void sl_ble_gatt_quiesce_before_nwp_deinit(bool graceful)
+{
+    bool was_connected = g_gatt.connected;
+    uint8_t peer_addr[RSI_DEV_ADDR_LEN];
+
+    memcpy(peer_addr, g_gatt.peer_addr, RSI_DEV_ADDR_LEN);
+    if (g_gatt.bond_recycle_timer != NULL) {
+        osTimerStop(g_gatt.bond_recycle_timer);
+    }
+
+    if (graceful && sl_si91x_is_device_initialized() && rsi_ble_state_is_enabled()) {
+        if (g_gatt.advertising) {
+            (void)sl_ble_gatt_adv_stop();
+        }
+        if (g_gatt.connected) {
+            (void)sl_ble_gatt_disconnect();
+        }
+        for (uint32_t waited = 0; g_gatt.worker_in_cmd && waited < 200; waited += 10) {
+            osDelay(10);
+        }
+    }
+
+    // Stop any further BLE commands from entering the SDK driver while NWP is
+    // torn down.
+    rsi_ble_set_opermode_state(false);
+    sl_ble_gatt_profile_invalidate();
+
+    if (was_connected && g_gatt.cbs && g_gatt.cbs->on_disconnect) {
+        g_gatt.cbs->on_disconnect(peer_addr, graceful ? 0x0016 : 0x0008);
+    }
 }
 
 bool sl_ble_gatt_profile_is_valid(void)
@@ -762,11 +1058,11 @@ int32_t sl_ble_gatt_adv_stop(void)
         return RSI_SUCCESS;
     }
     status = rsi_ble_stop_advertising();
+    g_gatt.advertising = false;
     if (status != RSI_SUCCESS) {
         LOG_DRV_ERROR("BLE stop advertising failed: %ld\r\n", (long)status);
         return status;
     }
-    g_gatt.advertising = false;
     LOG_DRV_INFO("BLE advertising stopped\r\n");
     return RSI_SUCCESS;
 }
@@ -798,10 +1094,18 @@ uint16_t sl_ble_gatt_mtu(void)
 
 int32_t sl_ble_gatt_indicate(uint16_t handle, const uint8_t *data, uint16_t len)
 {
+    uint16_t mtu;
+    uint16_t max_len;
+
     if (!g_gatt.connected) {
         return RSI_ERROR_NOT_IN_CONNECTED_STATE;
     }
-    if (data == NULL || len == 0 || len > (uint16_t)(g_gatt.mtu - 3)) {
+    mtu = g_gatt.mtu;
+    max_len = (mtu > 3) ? (uint16_t)(mtu - 3) : 0;
+    if (max_len > SL_BLE_GATT_ATT_VALUE_MAX) {
+        max_len = SL_BLE_GATT_ATT_VALUE_MAX;
+    }
+    if (data == NULL || len == 0 || len > max_len) {
         return RSI_ERROR_INVALID_PARAM;
     }
     // The sync variant blocks until the client confirmed the indication and
@@ -816,17 +1120,26 @@ int32_t sl_ble_gatt_indicate(uint16_t handle, const uint8_t *data, uint16_t len)
 int32_t sl_ble_gatt_read_response(const uint8_t dev_addr[RSI_DEV_ADDR_LEN], uint16_t handle, uint16_t offset,
                                   const uint8_t *data, uint16_t len)
 {
-    return rsi_ble_gatt_read_response((uint8_t *)dev_addr, 0, handle, offset, len, data);
+    uint8_t read_type = (offset > 0) ? 1 : 0;
+
+    return rsi_ble_gatt_read_response((uint8_t *)dev_addr, read_type, handle, offset, len, data);
 }
 
-int32_t sl_ble_gatt_read_error(const uint8_t dev_addr[RSI_DEV_ADDR_LEN], uint16_t handle, uint8_t err)
+int32_t sl_ble_gatt_read_error(const uint8_t dev_addr[RSI_DEV_ADDR_LEN], uint16_t handle, uint16_t offset, uint8_t err)
 {
-    return rsi_ble_att_error_response((uint8_t *)dev_addr, handle, RSI_BLE_ATT_READ_REQUEST, err);
+    uint8_t opcode = (offset > 0) ? RSI_BLE_ATT_READ_BLOB_REQUEST : RSI_BLE_ATT_READ_REQUEST;
+
+    return rsi_ble_att_error_response((uint8_t *)dev_addr, handle, opcode, err);
 }
 
 int32_t sl_ble_gatt_write_response(const uint8_t dev_addr[RSI_DEV_ADDR_LEN])
 {
     return rsi_ble_gatt_write_response((uint8_t *)dev_addr, 0);
+}
+
+int32_t sl_ble_gatt_write_error(const uint8_t dev_addr[RSI_DEV_ADDR_LEN], uint16_t handle, uint8_t err)
+{
+    return rsi_ble_att_error_response((uint8_t *)dev_addr, handle, RSI_BLE_ATT_WRITE_REQUEST, err);
 }
 
 int32_t sl_ble_gatt_disconnect(void)

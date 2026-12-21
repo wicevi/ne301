@@ -208,30 +208,58 @@ int32_t rsi_ble_driver_deinit(void)
     return RSI_FAILURE;
   }
 
+  // Reject any new BLE commands immediately before tearing down OS objects.
+  ble_runtime_state = BLE_STATE_DISABLED;
+
 #if defined(SL_SI91X_PRINT_DBG_LOG)
   if (rsi_driver_cb->debug_prints_mutex) {
     osMutexDelete(rsi_driver_cb->debug_prints_mutex);
+    rsi_driver_cb->debug_prints_mutex = NULL;
   }
 #endif
 
-  // Delete BT semaphore
+  // Delete per-connection BLE buffer mutexes that may still be active if links
+  // were not cleanly disconnected prior to NWP teardown.
+  if (rsi_driver_cb->ble_cb) {
+    size_t max_peers = sizeof(rsi_driver_cb->ble_cb->remote_ble_info)
+                       / sizeof(rsi_driver_cb->ble_cb->remote_ble_info[0]);
+    for (size_t inx = 0; inx < max_peers; inx++) {
+      if (rsi_driver_cb->ble_cb->remote_ble_info[inx].ble_buff_mutex) {
+        osMutexDelete(rsi_driver_cb->ble_cb->remote_ble_info[inx].ble_buff_mutex);
+        rsi_driver_cb->ble_cb->remote_ble_info[inx].ble_buff_mutex = NULL;
+      }
+      rsi_driver_cb->ble_cb->remote_ble_info[inx].used = 0;
+    }
+  }
+
+  // Delete BT semaphore and clear handles to prevent UAF on concurrent exit.
   if (rsi_driver_cb->bt_common_cb->bt_cmd_sem) {
-    osSemaphoreDelete(rsi_driver_cb->bt_common_cb->bt_cmd_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->bt_common_cb->bt_cmd_sem;
+    rsi_driver_cb->bt_common_cb->bt_cmd_sem = NULL;
+    osSemaphoreDelete(sem);
   }
 
   if (rsi_driver_cb->bt_common_cb->bt_sem) {
-    osSemaphoreDelete(rsi_driver_cb->bt_common_cb->bt_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->bt_common_cb->bt_sem;
+    rsi_driver_cb->bt_common_cb->bt_sem = NULL;
+    osSemaphoreDelete(sem);
   }
 
   if (rsi_driver_cb->ble_cb->bt_cmd_sem) {
-    osSemaphoreDelete(rsi_driver_cb->ble_cb->bt_cmd_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->ble_cb->bt_cmd_sem;
+    rsi_driver_cb->ble_cb->bt_cmd_sem = NULL;
+    osSemaphoreDelete(sem);
   }
 
   if (rsi_driver_cb->ble_cb->bt_sem) {
-    osSemaphoreDelete(rsi_driver_cb->ble_cb->bt_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->ble_cb->bt_sem;
+    rsi_driver_cb->ble_cb->bt_sem = NULL;
+    osSemaphoreDelete(sem);
   }
   if (rsi_driver_cb->ble_cb->ble_buff_total_mutex) {
-    osMutexDelete(rsi_driver_cb->ble_cb->ble_buff_total_mutex);
+    osMutexId_t mtx = rsi_driver_cb->ble_cb->ble_buff_total_mutex;
+    rsi_driver_cb->ble_cb->ble_buff_total_mutex = NULL;
+    osMutexDelete(mtx);
   }
 
   rsi_driver_cb->device_state = RSI_DEVICE_STATE_NONE;

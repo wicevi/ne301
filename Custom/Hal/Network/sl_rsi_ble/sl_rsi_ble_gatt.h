@@ -34,8 +34,11 @@
 #define SL_BLE_GATT_PROP_INDICATE      0x20
 
 // ATT error codes used by the server
-#define SL_BLE_GATT_ATT_ERR_READ_NOT_PERMITTED   0x02
-#define SL_BLE_GATT_ATT_ERR_INSUFFICIENT_AUTHEN  0x05
+#define SL_BLE_GATT_ATT_ERR_READ_NOT_PERMITTED    0x02
+#define SL_BLE_GATT_ATT_ERR_WRITE_NOT_PERMITTED   0x03
+#define SL_BLE_GATT_ATT_ERR_INSUFFICIENT_AUTHEN   0x05
+#define SL_BLE_GATT_ATT_ERR_INVALID_OFFSET        0x07
+#define SL_BLE_GATT_ATT_ERR_APP_BUSY              0x80
 
 /// @brief One local characteristic. A NOTIFY/INDICATE characteristic gets a
 ///        CCCD; a client writing it is reported through on_subscribe().
@@ -107,6 +110,18 @@ int32_t sl_ble_gatt_profile_create(const sl_ble_gatt_profile_t *profile);
 ///        someone else (netif recovery, mode switch).
 void sl_ble_gatt_profile_invalidate(void);
 
+/// @brief Remove the local GATT service from the live NWP (if created) and
+///        invalidate the local profile state. Use on partial setup failure
+///        while the NWP is still running.
+void sl_ble_gatt_profile_remove(void);
+
+/// @brief Quiesce BLE GATT activity right before NWP/Wi-Fi deinit.
+///        When graceful is true (healthy teardown), stops advertising and
+///        disconnects an active link before disabling BLE commands. When false
+///        (fault recovery on an unresponsive NWP), disables BLE commands and
+///        drops local state without issuing blocking SPI commands.
+void sl_ble_gatt_quiesce_before_nwp_deinit(bool graceful);
+
 bool sl_ble_gatt_profile_is_valid(void);
 
 /// @brief Set legacy advertising data and scan response (each <= 31 bytes).
@@ -134,9 +149,11 @@ int32_t sl_ble_gatt_indicate(uint16_t handle, const uint8_t *data, uint16_t len)
 int32_t sl_ble_gatt_read_response(const uint8_t dev_addr[6], uint16_t handle, uint16_t offset,
                                   const uint8_t *data, uint16_t len);
 /// @brief Reject an on_read() request with an ATT error code
-int32_t sl_ble_gatt_read_error(const uint8_t dev_addr[6], uint16_t handle, uint8_t err);
+int32_t sl_ble_gatt_read_error(const uint8_t dev_addr[6], uint16_t handle, uint16_t offset, uint8_t err);
 /// @brief Acknowledge an on_write() request that had with_response set
 int32_t sl_ble_gatt_write_response(const uint8_t dev_addr[6]);
+/// @brief Reject an on_write() request (with_response set) with an ATT error code
+int32_t sl_ble_gatt_write_error(const uint8_t dev_addr[6], uint16_t handle, uint8_t err);
 
 /// @brief Disconnect the peer
 int32_t sl_ble_gatt_disconnect(void);

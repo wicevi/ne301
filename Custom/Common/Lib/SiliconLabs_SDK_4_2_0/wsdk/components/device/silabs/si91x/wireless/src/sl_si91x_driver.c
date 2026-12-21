@@ -591,10 +591,12 @@ sl_status_t sl_si91x_driver_init(const sl_wifi_device_configuration_t *config, s
 
 #ifdef SLI_SI91X_ENABLE_BLE
   if (config->boot_config.coex_mode == SL_SI91X_BLE_MODE || config->boot_config.coex_mode == SL_SI91X_WLAN_BLE_MODE) {
-    // Wait for BT card ready
-    rsi_bt_common_init();
-    // Set BLE runtime state to enabled
-    rsi_ble_set_opermode_state(true);
+    // Wait for BT card ready; only mark BLE operational when the BT stack responded
+    if (rsi_bt_common_init()) {
+      rsi_ble_set_opermode_state(true);
+    } else {
+      rsi_ble_set_opermode_state(false);
+    }
   } else {
     // Set BLE runtime state to disabled if BLE is not enabled in coex_mode
     rsi_ble_set_opermode_state(false);

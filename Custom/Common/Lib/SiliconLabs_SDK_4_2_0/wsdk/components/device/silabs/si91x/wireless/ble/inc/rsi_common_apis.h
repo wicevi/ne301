@@ -227,8 +227,9 @@ extern int32_t rsi_driver_version(uint8_t *request);
 
 /**
  * @brief      Wait for BT card ready
- * @return     void
+ * @return     true when BT card ready was received (or already completed),
+ *             false when the wait timed out.
  * */
-void rsi_bt_common_init(void);
+bool rsi_bt_common_init(void);
 
 #endif
