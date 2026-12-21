@@ -1,11 +1,10 @@
 /**
  * @file    usb_rndis_netif.c
- * @brief   lwIP netif "ue" over CherryUSB host RNDIS (4G modem uplink).
+ * @brief   lwIP netif "ur" over CherryUSB host RNDIS (USB NIC uplink).
  *
- * Replaces the former usb_ecm_netif.c (USBX CDC-ECM). The modem is used in
- * RNDIS mode (AT+QCFG="usbnet" RNDIS variant); the CherryUSB usbh_rndis
- * class auto-loads on enumeration and calls the usbh_rndis_run/stop hooks
- * implemented here for link state, the class rx thread and frame IO:
+ * Acquires PWR_USB_CELLULAR_NAME (module power) + PWR_USB (USB1 host), enumerates RNDIS
+ * + optional USB virtual serial AT (NETIF_USB_MODEM_AT_IS_ENABLE), then DHCP.
+ *
  *   RX: usbh_rndis_rx_thread (class) -> usbh_rndis_eth_input() -> pbuf -> netif
  *   TX: lwip output -> tx queue -> usbh_rndis_get_eth_txbuf/eth_output()
  */
@@ -20,10 +19,13 @@
 #include "lwip/netifapi.h"
 #include "Log/debug.h"
 #include "mem.h"
+#include "pwr.h"
 #include "usb_cherry.h"
 #include "usbh_rndis.h"
 #include "chip_id_mac.h"
+#if NETIF_USB_MODEM_AT_IS_ENABLE
 #include "ms_modem.h"
+#endif
 #include "usb_rndis_netif.h"
 
 // Basic RNDIS link events
@@ -47,9 +49,8 @@ static netif_config_t usb_rndis_netif_cfg = {
     .gw = NETIF_USB_RNDIS_DEFAULT_GW,
 };
 
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
-/// @brief 4G network interface status information (filled over the AT UART
-///         by ms_modem at init; layouts of modem_info_t/cellular_info_t match)
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+/// @brief Cellular status (USB virtual serial AT); layouts match modem_info_t
 static cellular_info_t usb_rndis_cellular_info = {0};
 #endif
 
@@ -64,7 +65,9 @@ static volatile struct usbh_rndis *g_rndis_host_class;
  * usbh_rndis_run() must not raise the lwip link then (init does it once the
  * media query says connected), only on a later hot-plug. */
 static volatile uint8_t usb_rndis_netif_in_init;
-
+static volatile uint8_t usb_rndis_link_down_reported;
+static uint8_t usb_rndis_unplugged_retries;
+static uint8_t usb_rndis_mod_pwr_held;
 typedef struct {
     uint16_t len;
     uint8_t *buf;
@@ -75,12 +78,64 @@ typedef struct {
 static void usb_rndis_tcpip_link_up_fn(void *ctx);
 static void usb_rndis_tcpip_link_down_fn(void *ctx);
 static void usb_rndis_netif_teardown(void);
+static void usb_rndis_mark_link_lost(uint8_t drop_class, const char *reason);
 
 /* True while the dongle is enumerated and bound to the RNDIS class. */
 static bool usb_rndis_device_present(void)
 {
     return usbh_find_class_instance("/dev/rndis") != NULL;
 }
+
+static void usb_rndis_mark_link_lost(uint8_t drop_class, const char *reason)
+{
+    if (drop_class) {
+        g_rndis_host_class = NULL;
+    }
+    usb_rndis_netif_link_flags |= USB_RNDIS_EVENT_DOWN;
+    usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
+    if (usb_rndis_netif_events != NULL) {
+        osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_DOWN);
+    }
+    if (tcpip_try_callback(usb_rndis_tcpip_link_down_fn, NULL) != ERR_OK) {
+        LOG_DRV_ERROR("ur: link-down try_callback failed (%s)", reason ? reason : "?");
+    }
+    if (!usb_rndis_netif_in_init && !usb_rndis_link_down_reported) {
+        usb_rndis_link_down_reported = 1;
+        LOG_DRV_WARN("ur: link lost (%s) -> sync DOWN", reason ? reason : "unknown");
+        nm_report_netif_event(NETIF_NAME_USB_RNDIS, NETIF_EVT_LINK_DOWN, NULL);
+    }
+}
+
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+static void usb_rndis_modem_event_cb(modem_event_t event)
+{
+    if (event == MODEM_EVENT_USB_DISCONNECTED) {
+        if ((usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) != 0 || g_rndis_host_class != NULL) {
+            usb_rndis_mark_link_lost(0, "usb-at-disconnect");
+        }
+    }
+}
+
+static int usb_rndis_refresh_modem_info(uint8_t is_update_all)
+{
+    int ret;
+
+    if (!modem_device_is_at_ready()) {
+        ret = modem_device_init_usb(2000);
+        if (ret != MODEM_OK) {
+            return AICAM_ERROR_UNAVAILABLE;
+        }
+        is_update_all = 1;
+    }
+    ret = modem_device_get_info((modem_info_t *)&usb_rndis_cellular_info, is_update_all);
+    snprintf(usb_rndis_cellular_info.transport, sizeof(usb_rndis_cellular_info.transport), "USB (RNDIS)");
+    if (ret != MODEM_OK) {
+        return AICAM_ERROR;
+    }
+    (void)modem_device_get_config((modem_config_t *)&usb_rndis_netif_cfg.cellular_cfg);
+    return AICAM_OK;
+}
+#endif
 
 /*
  * Called by the class driver when the RNDIS interface is up: remember the
@@ -90,6 +145,7 @@ static bool usb_rndis_device_present(void)
 void usbh_rndis_run(struct usbh_rndis *rndis_class)
 {
     g_rndis_host_class = rndis_class;
+    usb_rndis_link_down_reported = 0;
 
     uint8_t fallback_mac[6];
     netif_chip_id_get_mac(fallback_mac, NETIF_CHIP_MAC_USB_RNDIS);
@@ -103,7 +159,7 @@ void usbh_rndis_run(struct usbh_rndis *rndis_class)
         }
         if (mac_zero) {
             memcpy(rndis_class->mac, fallback_mac, 6);
-            printf("ue: device reported all-zero MAC, using chip-derived MAC\r\n");
+            printf("ur: device reported all-zero MAC, using chip-derived MAC\r\n");
         }
         memcpy(rndis_netif.hwaddr, rndis_class->mac, 6);
     }
@@ -114,16 +170,13 @@ void usbh_rndis_run(struct usbh_rndis *rndis_class)
     if (usb_rndis_netif_events != NULL) {
         osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_ACTIVATE);
     }
-    /* Hot-plug into a live session: the disconnect took the netif link down
-     * and nobody else raises it again (init only does it once), so the
-     * auto-reconnect that the unplug armed could never complete. The rx
-     * thread's media query gates TX until the modem is really connected. */
+    /* Hot-plug into a live session: raise L1 link and signal LINK_UP so the
+     * communication service reconnect task immediately runs DHCP + AT init. */
     if (!usb_rndis_netif_in_init && netif_get_by_index(rndis_netif.num + 1) == &rndis_netif) {
         if (tcpip_callback(usb_rndis_tcpip_link_up_fn, NULL) != ERR_OK) {
-            LOG_DRV_ERROR("ue: tcpip_callback(link up) failed");
+            LOG_DRV_ERROR("ur: tcpip_callback(link up) failed");
         }
     }
-    /* Dongle enumerated (USB host thread context, no driver mutex held). */
     nm_report_netif_event(NETIF_NAME_USB_RNDIS, NETIF_EVT_LINK_UP, NULL);
 }
 
@@ -132,43 +185,13 @@ void usbh_rndis_run(struct usbh_rndis *rndis_class)
 void usbh_rndis_stop(struct usbh_rndis *rndis_class)
 {
     (void)rndis_class;
-    g_rndis_host_class = NULL;
-    usb_rndis_netif_link_flags |= USB_RNDIS_EVENT_DOWN;
-    usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
-    if (usb_rndis_netif_events != NULL) {
-        osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_DOWN);
-    }
-    /* Dongle unplugged (USB host thread context). */
-    nm_report_netif_event(NETIF_NAME_USB_RNDIS, NETIF_EVT_LINK_DOWN, NULL);
+    usb_rndis_mark_link_lost(1, "usbh-stop");
 }
 
-/*
- * Class rx thread hook (NE301): the rx path had to give up while the dongle
- * is still enumerated (bulk submit error that is not a NAK). Before this
- * hook the thread just deleted itself and the netif stayed "up" with no rx —
- * no event, no recovery. Take the link down and report an unexpected link
- * loss; the service's auto-reconnect then runs usb_rndis_netif_up(), whose
- * NETIF_CMD_UP path re-initialises the driver when it finds the class alive
- * but the link dead.
- */
 void usbh_rndis_rx_fault(int err)
 {
-    LOG_DRV_ERROR("ue: rx path fault (%d), link down for recovery", err);
-    usb_rndis_netif_link_flags |= USB_RNDIS_EVENT_DOWN;
-    usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
-    if (usb_rndis_netif_events != NULL) {
-        osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_DOWN);
-    }
-    if (netif_get_by_index(rndis_netif.num + 1) == &rndis_netif) {
-        /* Synchronous (the netifapi_* calls wait for the tcpip thread): the
-         * netif must read DOWN before LINK_DOWN is reported, otherwise the
-         * reconnect it kicks could snapshot it as still UP. */
-        (void)netifapi_dhcp_stop(&rndis_netif);
-        netifapi_netif_set_down(&rndis_netif);
-        netifapi_netif_set_link_down(&rndis_netif);
-    }
-    /* Driver self-detected link loss (rx thread context). */
-    nm_report_netif_event(NETIF_NAME_USB_RNDIS, NETIF_EVT_LINK_DOWN, NULL);
+    LOG_DRV_ERROR("ur: rx path fault (%d), link down for recovery", err);
+    usb_rndis_mark_link_lost(1, "rx-fault");
 }
 
 /* Class rx thread delivers raw ethernet frames (thread context). */
@@ -210,7 +233,17 @@ static void usb_rndis_tx_worker(void *argument)
         if (osMessageQueueGet(usb_rndis_tx_queue, &item, NULL, osWaitForever) != osOK) continue;
         if (item.buf == NULL || item.len == 0) continue;
 
-        if ((usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) == 0 || g_rndis_host_class == NULL) {
+        struct usbh_rndis *cls = (struct usbh_rndis *)g_rndis_host_class;
+        if ((usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) == 0 || cls == NULL) {
+            hal_mem_free(item.buf);
+            continue;
+        }
+        /* Carrier/PDP not connected yet while USB is healthy: drop frame
+         * silently instead of treating -USB_ERR_NOTCONN as USB unplug. */
+        if (!cls->connect_status) {
+            if (!usb_rndis_device_present() || usb_cherry_host_is_port_gone()) {
+                usb_rndis_mark_link_lost(1, "tx-unplugged");
+            }
             hal_mem_free(item.buf);
             continue;
         }
@@ -221,7 +254,17 @@ static void usb_rndis_tx_worker(void *argument)
             /* Blocks until the bulk URB completes (class-internal semaphore). */
             int ret = usbh_rndis_eth_output(item.len);
             if (ret < 0) {
-                LOG_DRV_DEBUG("ue tx error: %d", ret);
+                LOG_DRV_DEBUG("ur tx error: %d", ret);
+                if (ret == -USB_ERR_NOTCONN || ret == -USB_ERR_SHUTDOWN ||
+                    ret == -USB_ERR_NODEV || ret == -USB_ERR_BUSY) {
+                    usb_rndis_mark_link_lost(1, "tx-fatal");
+                    hal_mem_free(item.buf);
+                    while (osMessageQueueGet(usb_rndis_tx_queue, &item, NULL, 0) == osOK) {
+                        if (item.buf != NULL) hal_mem_free(item.buf);
+                    }
+                    osDelay(50);
+                    continue;
+                }
             }
         }
         hal_mem_free(item.buf);
@@ -283,6 +326,7 @@ static err_t usb_rndis_netif_ethernetif_init(struct netif *netif)
 static void usb_rndis_tcpip_link_up_fn(void *ctx)
 {
     (void)ctx;
+    usb_rndis_link_down_reported = 0;
     netif_set_link_up(&rndis_netif);
     if (usb_rndis_netif_events != NULL) {
         osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_UP);
@@ -294,30 +338,28 @@ static void usb_rndis_tcpip_link_up_fn(void *ctx)
 static void usb_rndis_tcpip_link_down_fn(void *ctx)
 {
     (void)ctx;
-    (void)netifapi_dhcp_stop(&rndis_netif);
-    netif_set_down(&rndis_netif);
-    netif_set_link_down(&rndis_netif);
+    if (netif_get_by_index(rndis_netif.num + 1) == &rndis_netif) {
+        /* Running in tcpip_thread context: call dhcp_stop directly (never netifapi_*). */
+        dhcp_stop(&rndis_netif);
+        netif_set_down(&rndis_netif);
+        netif_set_link_down(&rndis_netif);
+        ip_addr_set_zero_ip4(&rndis_netif.ip_addr);
+        ip_addr_set_zero_ip4(&rndis_netif.netmask);
+        ip_addr_set_zero_ip4(&rndis_netif.gw);
+    }
+    usb_rndis_netif_link_flags |= USB_RNDIS_EVENT_DOWN;
     usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
     if (usb_rndis_netif_events != NULL) {
         osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_DOWN);
     }
 }
 
-/* Host stack event: a device appeared on USB2 — the RNDIS class itself
- * reports via usbh_rndis_run/stop; link up happens once the class is
- * connected and media state is up (the class rx thread sets connect_status,
- * then keepalive polls keep it honest). We treat class activation + media
- * up as link up. */
 static void usb_rndis_host_event_cb(uint8_t busid, uint8_t hub_index, uint8_t hub_port,
                                      uint8_t intf, uint8_t event)
 {
     (void)busid; (void)hub_index; (void)hub_port; (void)intf;
-    if (event == USBH_EVENT_INTERFACE_STOP) {
-        usb_rndis_netif_link_flags |= USB_RNDIS_EVENT_DOWN;
-        usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
-        if (tcpip_callback(usb_rndis_tcpip_link_down_fn, NULL) != ERR_OK) {
-            LOG_DRV_ERROR("ue: tcpip_callback(link down) failed");
-        }
+    if (event == USBH_EVENT_DEVICE_DISCONNECTED || event == USBH_EVENT_INTERFACE_STOP) {
+        usb_rndis_mark_link_lost(1, "usb-host-disconnect");
     }
 }
 
@@ -328,55 +370,18 @@ int usb_rndis_netif_init(void)
     int ret = AICAM_OK;
     struct netif *ue = NULL;
     uint32_t event = 0;
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
-    uint8_t try_count = 0;
 
-    /* The modem service (AT over UART) is exclusive: refuse if '4g' or a
-     * previous 'ue' session still owns it. */
-    if (modem_device_get_state() != MODEM_STATE_UNINIT) return AICAM_ERROR_BUSY;
-#endif
-
+    /* Idempotent: boot auto-start or a prior init may already own the session. */
     ue = netif_get_by_index(rndis_netif.num + 1);
-    if (ue != NULL && ue == &rndis_netif) return -1;
+    if (ue != NULL && ue == &rndis_netif) {
+        LOG_DRV_INFO("ur: already initialized (use 'ifconfig ur up' or deinit first)");
+        return AICAM_OK;
+    }
     ue = NULL;
-
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
-    /* Bring up the AT channel, read identity/SIM/signal/config, and make
-     * sure the modem is in RNDIS usbnet mode (QCFG persists across boots). */
-    do {
-        if (ret != 0) {
-            modem_device_deinit();
-            osDelay(NETIF_4G_CAT1_PPP_INTERVAL_MS);
-        }
-        ret = modem_device_init();
-    } while (ret != 0 && ++try_count < NETIF_4G_CAT1_TRY_CNT);
-    if (ret != 0) return ret;
-
-    ret = modem_device_get_info((modem_info_t *)&usb_rndis_cellular_info, 1);
-    if (ret != 0) {
-        LOG_DRV_ERROR("modem get info failed(ret = %d)!", ret);
-        modem_device_deinit();
-        return ret;
-    }
-
-    ret = modem_device_get_config((modem_config_t *)&usb_rndis_netif_cfg.cellular_cfg);
-    if (ret != 0) {
-        LOG_DRV_ERROR("modem get config failed(ret = %d)!", ret);
-        modem_device_deinit();
-        return ret;
-    }
-
-    ret = modem_device_check_and_enable_rndis();
-    if (ret != 0) {
-        LOG_DRV_ERROR("modem check and enable rndis failed(ret = %d)!", ret);
-        modem_device_deinit();
-        return ret;
-    }
-    ret = AICAM_OK;
-#endif
 
     usb_rndis_netif_events = osEventFlagsNew(NULL);
     if (usb_rndis_netif_events == NULL) {
+        LOG_DRV_ERROR("ur: event flags create failed");
         ret = AICAM_ERROR_NO_MEMORY;
         goto usb_rndis_netif_init_exit;
     }
@@ -385,6 +390,7 @@ int usb_rndis_netif_init(void)
     if (usb_rndis_netif_mutex == NULL) {
         usb_rndis_netif_mutex = osMutexNew(NULL);
         if (usb_rndis_netif_mutex == NULL) {
+            LOG_DRV_ERROR("ur: mutex create failed");
             ret = AICAM_ERROR_NO_MEMORY;
             goto usb_rndis_netif_init_exit;
         }
@@ -392,6 +398,7 @@ int usb_rndis_netif_init(void)
 
     usb_rndis_tx_queue = osMessageQueueNew(USB_RNDIS_TX_QUEUE_DEPTH, sizeof(usb_rndis_tx_item_t), NULL);
     if (usb_rndis_tx_queue == NULL) {
+        LOG_DRV_ERROR("ur: tx queue create failed");
         ret = AICAM_ERROR_NO_MEMORY;
         goto usb_rndis_netif_init_exit;
     }
@@ -399,13 +406,14 @@ int usb_rndis_netif_init(void)
     /* named attrs: an attribute-less osThreadNew gets a generated default
      * name (shows up as garbage/"0 N" rows in system tools) */
     static const osThreadAttr_t ue_tx_thread_attr = {
-        .name = "ue_tx",
+        .name = "ur_tx",
         .priority = (osPriority_t) osPriorityNormal,
         .stack_size = 2048,
     };
     usb_rndis_tx_thread = osThreadNew(usb_rndis_tx_worker, NULL, &ue_tx_thread_attr);
     if (usb_rndis_tx_thread == NULL) {
         usb_rndis_tx_run = 0;
+        LOG_DRV_ERROR("ur: tx thread create failed");
         ret = AICAM_ERROR_NO_MEMORY;
         goto usb_rndis_netif_init_exit;
     }
@@ -413,28 +421,107 @@ int usb_rndis_netif_init(void)
     // Register lwIP netif (run on tcpip thread)
     err_t nif_err = netifapi_netif_add(&rndis_netif, NULL, NULL, NULL, NULL, &usb_rndis_netif_ethernetif_init, &tcpip_input);
     if (nif_err != ERR_OK) {
+        LOG_DRV_ERROR("ur: netif_add failed (err=%d)", (int)nif_err);
         ret = AICAM_ERROR;
         goto usb_rndis_netif_init_exit;
     }
 
     osEventFlagsClear(usb_rndis_netif_events, USB_RNDIS_EVENT_ACTIVATE);
 
-    /* Starts the CherryUSB host stack on USB2 (idempotent). The modem
+    /* Starts the CherryUSB host stack on USB1 (idempotent). The modem
      * enumerates and the usbh_rndis class fires usbh_rndis_run(). */
     usb_rndis_netif_in_init = 1;
+    usb_rndis_link_down_reported = 0;
+    if (!usb_rndis_mod_pwr_held) {
+        pwr_manager_acquire(pwr_manager_get_handle(PWR_USB_CELLULAR_NAME));
+        usb_rndis_mod_pwr_held = 1;
+    }
     ret = usb_cherry_host_init(usb_rndis_host_event_cb);
     if (ret != 0) {
+        LOG_DRV_ERROR("ur: usb host init failed (ret=%d)", ret);
         ret = AICAM_ERROR;
         goto usb_rndis_netif_init_exit;
     }
 
+    /* Adopt class if already enumerated before netif init (e.g. adaptive probe). */
+    if (usb_rndis_device_present() && g_rndis_host_class != NULL) {
+        osEventFlagsSet(usb_rndis_netif_events, USB_RNDIS_EVENT_ACTIVATE);
+    }
+
     // Wait for the class to come up (device may already be plugged or
     // appear later; hotplug after init re-fires ACTIVATE).
-    event = osEventFlagsWait(usb_rndis_netif_events, USB_RNDIS_EVENT_ACTIVATE, osFlagsWaitAny, NETIF_USB_RNDIS_ACTIVATE_TIMEOUT_MS);
+    LOG_DRV_INFO("ur: waiting for RNDIS enumerate (timeout %u ms)...",
+                 (unsigned)NETIF_USB_RNDIS_ACTIVATE_TIMEOUT_MS);
+    {
+        uint32_t waited = 0;
+        uint32_t timeout_ms = NETIF_USB_RNDIS_ACTIVATE_TIMEOUT_MS;
+        uint8_t port_gone_retries = 0;
+        event = osFlagsErrorTimeout;
+        while (waited < timeout_ms) {
+            event = osEventFlagsWait(usb_rndis_netif_events, USB_RNDIS_EVENT_ACTIVATE,
+                                     osFlagsWaitAny, 200);
+            if ((event & osFlagsError) == 0) {
+                break;
+            }
+            if (usb_rndis_device_present() && g_rndis_host_class != NULL) {
+                event = USB_RNDIS_EVENT_ACTIVATE;
+                break;
+            }
+            if (usb_cherry_host_is_port_gone() && port_gone_retries < 4) {
+                port_gone_retries++;
+                timeout_ms = 28000U;
+                LOG_DRV_WARN("ur: USB1 host quiesced (port_gone) during init, soft-resetting (%u/4)",
+                             (unsigned)port_gone_retries);
+                osDelay(1000);
+                if (usb_cherry_host_soft_reset() != 0) {
+                    LOG_DRV_ERROR("ur: USB1 host soft reset failed");
+                    break;
+                }
+                waited += 1800;
+                continue;
+            }
+            waited += 200;
+        }
+    }
     if (event & osFlagsError) {
+        LOG_DRV_ERROR("ur: RNDIS device not found (USB1 host, no enumerate within %u ms)",
+                      (unsigned)NETIF_USB_RNDIS_ACTIVATE_TIMEOUT_MS);
         ret = AICAM_ERROR_TIMEOUT;
         goto usb_rndis_netif_init_exit;
     }
+
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+    memset(&usb_rndis_cellular_info, 0, sizeof(usb_rndis_cellular_info));
+    usb_rndis_cellular_info.csq_value = 99;
+    usb_rndis_cellular_info.ber_value = 99;
+    usb_rndis_cellular_info.rssi = -113;
+    usb_rndis_cellular_info.arfcn = -1;
+    usb_rndis_cellular_info.pci = -1;
+    usb_rndis_cellular_info.rsrp = MODEM_RF_VALUE_INVALID;
+    usb_rndis_cellular_info.rsrq = MODEM_RF_VALUE_INVALID;
+    usb_rndis_cellular_info.sinr = MODEM_RF_VALUE_INVALID;
+    snprintf(usb_rndis_cellular_info.transport, sizeof(usb_rndis_cellular_info.transport), "USB (RNDIS)");
+    modem_device_set_event_cb(usb_rndis_modem_event_cb);
+    ret = modem_device_init_usb(5000);
+    if (ret != 0) {
+        LOG_DRV_WARN("ur: USB AT init failed(ret=%d), continue without modem info", ret);
+        ret = AICAM_OK;
+    } else {
+        if (!nm_cellular_is_fast_boot()) {
+            if (modem_device_get_info((modem_info_t *)&usb_rndis_cellular_info, 1) != 0) {
+                LOG_DRV_WARN("ur: modem get info failed");
+            }
+            snprintf(usb_rndis_cellular_info.transport, sizeof(usb_rndis_cellular_info.transport), "USB (RNDIS)");
+            (void)modem_device_get_config((modem_config_t *)&usb_rndis_netif_cfg.cellular_cfg);
+        }
+        int cid = (usb_rndis_netif_cfg.cellular_cfg.apn_context_id >= 1)
+                  ? usb_rndis_netif_cfg.cellular_cfg.apn_context_id : 1;
+        int ad_ret = modem_device_ensure_netdev_autodial(cid);
+        if (ad_ret != MODEM_OK && ad_ret != MODEM_ERR_NOT_SUPPORT) {
+            LOG_DRV_WARN("ur: ensure QNETDEVCTL auto-dial failed(ret=%d)", ad_ret);
+        }
+    }
+#endif
 
     /* Class connected: wait briefly for media up, then raise the netif. The
      * class rx thread polls OID_GEN_MEDIA_CONNECT_STATUS and records the
@@ -443,14 +530,26 @@ int usb_rndis_netif_init(void)
      * buffer and g_rndis_buf raced at every session start. */
     for (uint32_t waited = 0; waited < NETIF_USB_RNDIS_UP_TIMEOUT_MS; waited += 128) {
         struct usbh_rndis *cls = (struct usbh_rndis *)g_rndis_host_class;
-        if (cls != NULL && cls->connect_status) {
+        if (cls == NULL || usb_cherry_host_is_port_gone()) {
+            break;
+        }
+        if (cls->connect_status) {
             break;
         }
         osDelay(128);
     }
-    if (tcpip_callback(usb_rndis_tcpip_link_up_fn, NULL) != ERR_OK) {
-        ret = AICAM_ERROR;
-        goto usb_rndis_netif_init_exit;
+    if (g_rndis_host_class == NULL || !usb_rndis_device_present() ||
+        usb_cherry_host_is_port_gone()) {
+        LOG_DRV_WARN("ur: USB link lost during init (port_gone=%d), deferring recovery to up",
+                     (int)usb_cherry_host_is_port_gone());
+        netifapi_netif_set_link_down(&rndis_netif);
+    } else {
+        if (tcpip_callback(usb_rndis_tcpip_link_up_fn, NULL) != ERR_OK) {
+            LOG_DRV_ERROR("ur: link-up callback failed");
+            ret = AICAM_ERROR;
+            goto usb_rndis_netif_init_exit;
+        }
+        LOG_DRV_INFO("ur: RNDIS session ready");
     }
 
 usb_rndis_netif_init_exit:
@@ -472,12 +571,20 @@ static void usb_rndis_netif_teardown(void)
         netifapi_netif_set_link_down(&rndis_netif);
         (void)netifapi_netif_remove(&rndis_netif);
     }
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+    modem_device_set_event_cb(NULL);
+    if (modem_device_get_state() != MODEM_STATE_UNINIT) {
+        modem_device_deinit();
+    }
+#endif
     usb_cherry_host_deinit();
+    if (usb_rndis_mod_pwr_held) {
+        pwr_manager_release(pwr_manager_get_handle(PWR_USB_CELLULAR_NAME));
+        usb_rndis_mod_pwr_held = 0;
+        osDelay(200);
+    }
     g_rndis_host_class = NULL;
     usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
-    modem_device_deinit();
-#endif
 
     if (usb_rndis_tx_thread != NULL) {
         usb_rndis_tx_run = 0;
@@ -504,15 +611,8 @@ static void usb_rndis_netif_teardown(void)
  * result; the caller keeps the ctrl mutex. */
 static int usb_rndis_netif_reinit(void)
 {
-    LOG_DRV_WARN("ue: re-initialising the RNDIS session (link recovery)");
+    LOG_DRV_WARN("ur: re-initialising the RNDIS session (link recovery)");
     usb_rndis_netif_teardown();
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
-    /* The modem needs a moment after the AT session is closed before it
-     * answers the identity/registration queries of the next one (an immediate
-     * re-open came back with "Get Operator failed", CSQ 0, REG unknown) —
-     * same pacing the driver's own init retry uses. */
-    osDelay(NETIF_4G_CAT1_PPP_INTERVAL_MS);
-#endif
     return usb_rndis_netif_init();
 }
 
@@ -526,7 +626,7 @@ int usb_rndis_netif_up(void)
     uint32_t event = 0;
 
     /* UP alone must be able to revive the interface: the service's
-     * auto-reconnect only ever issues NETIF_CMD_UP for ue, and a previous
+     * auto-reconnect only ever issues NETIF_CMD_UP for ur, and a previous
      * recovery may have left the session DEINIT (its init failed, e.g. the
      * dongle was unplugged at the time). */
     ue = netif_get_by_index(rndis_netif.num + 1);
@@ -535,39 +635,81 @@ int usb_rndis_netif_up(void)
         if (ret != AICAM_OK) return ret;
     }
 
-    if (!netif_is_link_up(&rndis_netif)) {
+    int link_ok = (netif_is_link_up(&rndis_netif) &&
+                   (usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) != 0 &&
+                   g_rndis_host_class != NULL &&
+                   usb_rndis_device_present() &&
+                   !usb_cherry_host_is_port_gone());
+    if (!link_ok) {
         /* The class raises the link from usbh_rndis_run() (a re-plugged
          * dongle) or at the end of init. Poll the netif flag: the event-flag
          * wait used to race a link-up landing between the check above and
          * the flags clear. */
-        for (uint32_t waited = 0; waited < NETIF_USB_RNDIS_UP_TIMEOUT_MS && !netif_is_link_up(&rndis_netif); waited += 50) {
-            osDelay(50);
-        }
-        if (!netif_is_link_up(&rndis_netif)) {
-            if (!usb_rndis_device_present()) {
-                /* Unplugged: nothing to revive, the caller retries later and
-                 * usbh_rndis_run() raises the link when it comes back. */
-                return AICAM_ERROR_TIMEOUT;
-            }
-            /* Enumerated but no link: the class rx thread is gone (it hit a
-             * host-side fault, reported LINK_DOWN and exited) and nothing
-             * but a fresh session re-creates it. */
-            ret = usb_rndis_netif_reinit();
-            if (ret != AICAM_OK) return ret;
-            for (uint32_t waited = 0; waited < NETIF_USB_RNDIS_UP_TIMEOUT_MS && !netif_is_link_up(&rndis_netif); waited += 50) {
+        if (!usb_cherry_host_is_port_gone()) {
+            for (uint32_t waited = 0; waited < NETIF_USB_RNDIS_UP_TIMEOUT_MS; waited += 50) {
+                if (netif_is_link_up(&rndis_netif) &&
+                    (usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) != 0 &&
+                    g_rndis_host_class != NULL &&
+                    usb_rndis_device_present()) {
+                    link_ok = 1;
+                    break;
+                }
+                if (usb_cherry_host_is_port_gone()) {
+                    break;
+                }
                 osDelay(50);
             }
-            if (!netif_is_link_up(&rndis_netif)) return AICAM_ERROR_TIMEOUT;
+        }
+        if (!link_ok) {
+            if (usb_cherry_host_is_port_gone()) {
+                usb_rndis_unplugged_retries = 0;
+                LOG_DRV_WARN("ur: USB1 host quiesced (port_gone), re-initialising RNDIS session");
+            } else if (!usb_rndis_device_present()) {
+                if (++usb_rndis_unplugged_retries < 4) {
+                    return AICAM_ERROR_TIMEOUT;
+                }
+                usb_rndis_unplugged_retries = 0;
+                LOG_DRV_WARN("ur: device absent for 4 retries, power-cycling USB host");
+            }
+            /* Enumerated but no link (or periodic USB host recovery). */
+            ret = usb_rndis_netif_reinit();
+            if (ret != AICAM_OK) return ret;
+            for (uint32_t waited = 0; waited < NETIF_USB_RNDIS_UP_TIMEOUT_MS; waited += 50) {
+                if (netif_is_link_up(&rndis_netif) &&
+                    (usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) != 0 &&
+                    g_rndis_host_class != NULL &&
+                    usb_rndis_device_present() &&
+                    !usb_cherry_host_is_port_gone()) {
+                    link_ok = 1;
+                    break;
+                }
+                osDelay(50);
+            }
+            if (!link_ok) return AICAM_ERROR_TIMEOUT;
         }
     }
+    usb_rndis_unplugged_retries = 0;
+    osEventFlagsClear(usb_rndis_netif_events, USB_RNDIS_EVENT_DOWN);
 
-    /* RNDIS link flap window: if the device re-enumerates during this period,
-     * bail out and let the caller retry. */
-    osEventFlagsClear(usb_rndis_netif_events, USB_RNDIS_EVENT_UP | USB_RNDIS_EVENT_DOWN);
-    osDelay(NETIF_USB_RNDIS_STABLE_TIME_MS);
-    if ((osEventFlagsGet(usb_rndis_netif_events) & USB_RNDIS_EVENT_DOWN) != 0) {
-        return AICAM_ERROR;
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+    if (!modem_device_is_at_ready()) {
+        if (modem_device_init_usb(3000) == MODEM_OK) {
+            if (!nm_cellular_is_fast_boot()) {
+                (void)modem_device_get_info((modem_info_t *)&usb_rndis_cellular_info, 1);
+                snprintf(usb_rndis_cellular_info.transport, sizeof(usb_rndis_cellular_info.transport), "USB (RNDIS)");
+                (void)modem_device_get_config((modem_config_t *)&usb_rndis_netif_cfg.cellular_cfg);
+            }
+        }
     }
+    if (modem_device_is_at_ready()) {
+        int cid = (usb_rndis_netif_cfg.cellular_cfg.apn_context_id >= 1)
+                  ? usb_rndis_netif_cfg.cellular_cfg.apn_context_id : 1;
+        int ad_ret = modem_device_ensure_netdev_autodial(cid);
+        if (ad_ret != MODEM_OK && ad_ret != MODEM_ERR_NOT_SUPPORT) {
+            LOG_DRV_WARN("ur: ensure QNETDEVCTL auto-dial before DHCP failed(ret=%d)", ad_ret);
+        }
+    }
+#endif
 
     IP4_ADDR(&ipaddr, usb_rndis_netif_cfg.ip_addr[0], usb_rndis_netif_cfg.ip_addr[1], usb_rndis_netif_cfg.ip_addr[2], usb_rndis_netif_cfg.ip_addr[3]);
     IP4_ADDR(&gateway, usb_rndis_netif_cfg.gw[0], usb_rndis_netif_cfg.gw[1], usb_rndis_netif_cfg.gw[2], usb_rndis_netif_cfg.gw[3]);
@@ -586,12 +728,21 @@ int usb_rndis_netif_up(void)
             return AICAM_ERROR;
         }
         uint32_t start_tick = HAL_GetTick();
+        uint32_t last_poke_tick = start_tick;
         uint32_t diff_tick;
+        uint8_t prev_carrier = (g_rndis_host_class != NULL &&
+                                ((struct usbh_rndis *)g_rndis_host_class)->connect_status) ? 1U : 0U;
         do {
             event = osEventFlagsWait(usb_rndis_netif_events, USB_RNDIS_EVENT_DOWN, osFlagsWaitAny, 100);
-            if (!(event & osFlagsError)) {
+            if (!(event & osFlagsError) ||
+                (usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) == 0 ||
+                g_rndis_host_class == NULL ||
+                usb_cherry_host_is_port_gone()) {
+                LOG_DRV_WARN("ur: link lost during DHCP (port_gone=%d)",
+                             (int)usb_cherry_host_is_port_gone());
                 (void)netifapi_dhcp_stop(&rndis_netif);
                 netifapi_netif_set_down(&rndis_netif);
+                netifapi_netif_set_link_down(&rndis_netif);
                 return AICAM_ERROR;
             }
             if (dhcp_supplied_address(&rndis_netif)) {
@@ -600,6 +751,17 @@ int usb_rndis_netif_up(void)
             }
             uint32_t end_tick = HAL_GetTick();
             diff_tick = (end_tick >= start_tick) ? (end_tick - start_tick) : (0xFFFFFFFFU - start_tick + end_tick);
+            uint32_t since_poke = (end_tick >= last_poke_tick) ? (end_tick - last_poke_tick) : (0xFFFFFFFFU - last_poke_tick + end_tick);
+            uint8_t cur_carrier = ((struct usbh_rndis *)g_rndis_host_class)->connect_status ? 1U : 0U;
+            if ((cur_carrier && !prev_carrier) ||
+                (since_poke >= 6000U && diff_tick < (NETIF_USB_RNDIS_DHCP_TIMEOUT_MS - 1000U))) {
+                prev_carrier = cur_carrier;
+                last_poke_tick = end_tick;
+                (void)netifapi_dhcp_stop(&rndis_netif);
+                (void)netifapi_dhcp_start(&rndis_netif);
+            } else {
+                prev_carrier = cur_carrier;
+            }
         } while (diff_tick < NETIF_USB_RNDIS_DHCP_TIMEOUT_MS);
         if (!dhcp_supplied_address(&rndis_netif)) {
             (void)netifapi_dhcp_stop(&rndis_netif);
@@ -619,6 +781,16 @@ int usb_rndis_netif_up(void)
         usb_rndis_netif_cfg.netmask[2] = ip4_addr3(&rndis_netif.netmask);
         usb_rndis_netif_cfg.netmask[3] = ip4_addr4(&rndis_netif.netmask);
     }
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+    if (modem_device_is_at_ready() && !nm_cellular_is_fast_boot()) {
+        uint8_t need_full = (strstr(usb_rndis_cellular_info.sim_status, "Ready") == NULL &&
+                             strstr(usb_rndis_cellular_info.sim_status, "READY") == NULL) ||
+                            usb_rndis_cellular_info.iccid[0] == '\0' ||
+                            strcmp(usb_rndis_cellular_info.iccid, "-") == 0 ||
+                            usb_rndis_cellular_info.model_name[0] == '\0' ? 1 : 0;
+        (void)usb_rndis_refresh_modem_info(need_full);
+    }
+#endif
     return AICAM_OK;
 }
 
@@ -651,22 +823,52 @@ void usb_rndis_netif_deinit(void)
 
 int usb_rndis_netif_config(netif_config_t *netif_cfg)
 {
+    netif_state_t st;
+    int ip_changed = 0;
+
     if (netif_cfg == NULL) return AICAM_ERROR_INVALID_PARAM;
-    if (usb_rndis_netif_state() != NETIF_STATE_DOWN) return AICAM_ERROR_BUSY;
-    if (netif_cfg->ip_mode == NETIF_IP_MODE_DHCP && netif_cfg->ip_mode != usb_rndis_netif_cfg.ip_mode) {
-        usb_rndis_netif_cfg.ip_mode = netif_cfg->ip_mode;
-    } else if (netif_cfg->ip_mode != NETIF_IP_MODE_DHCP) {
-        usb_rndis_netif_cfg.ip_mode = netif_cfg->ip_mode;
-        memcpy(usb_rndis_netif_cfg.ip_addr, netif_cfg->ip_addr, 4);
-        memcpy(usb_rndis_netif_cfg.netmask, netif_cfg->netmask, 4);
-        memcpy(usb_rndis_netif_cfg.gw, netif_cfg->gw, 4);
+    st = usb_rndis_netif_state();
+
+    if (netif_cfg->ip_mode != usb_rndis_netif_cfg.ip_mode ||
+        (netif_cfg->ip_mode != NETIF_IP_MODE_DHCP &&
+         (memcmp(usb_rndis_netif_cfg.ip_addr, netif_cfg->ip_addr, 4) != 0 ||
+          memcmp(usb_rndis_netif_cfg.netmask, netif_cfg->netmask, 4) != 0 ||
+          memcmp(usb_rndis_netif_cfg.gw, netif_cfg->gw, 4) != 0))) {
+        ip_changed = 1;
     }
+
+    if (ip_changed) {
+        if (st != NETIF_STATE_DOWN) return AICAM_ERROR_BUSY;
+        usb_rndis_netif_cfg.ip_mode = netif_cfg->ip_mode;
+        if (netif_cfg->ip_mode != NETIF_IP_MODE_DHCP) {
+            memcpy(usb_rndis_netif_cfg.ip_addr, netif_cfg->ip_addr, 4);
+            memcpy(usb_rndis_netif_cfg.netmask, netif_cfg->netmask, 4);
+            memcpy(usb_rndis_netif_cfg.gw, netif_cfg->gw, 4);
+        }
+    }
+
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+    if (memcmp(&usb_rndis_netif_cfg.cellular_cfg, &netif_cfg->cellular_cfg, sizeof(cellular_config_t)) != 0) {
+        memcpy(&usb_rndis_netif_cfg.cellular_cfg, &netif_cfg->cellular_cfg, sizeof(cellular_config_t));
+        if (modem_device_is_at_ready()) {
+            int ret = modem_device_set_config((const modem_config_t *)&usb_rndis_netif_cfg.cellular_cfg);
+            if (ret != MODEM_OK) {
+                LOG_DRV_ERROR("ur: modem set config failed(ret=%d)", ret);
+                return AICAM_ERROR;
+            }
+            int cid = (usb_rndis_netif_cfg.cellular_cfg.apn_context_id >= 1)
+                      ? usb_rndis_netif_cfg.cellular_cfg.apn_context_id : 1;
+            (void)modem_device_ensure_netdev_autodial(cid);
+        }
+    }
+#endif
     return AICAM_OK;
 }
 
 int usb_rndis_netif_info(netif_info_t *netif_info)
 {
     if (netif_info == NULL) return AICAM_ERROR_INVALID_PARAM;
+    memset(netif_info, 0, sizeof(*netif_info));
 #if LWIP_NETIF_HOSTNAME
     netif_info->host_name = rndis_netif.hostname;
 #else
@@ -678,9 +880,12 @@ int usb_rndis_netif_info(netif_info_t *netif_info)
     netif_info->rssi = 0;
     netif_info->ip_mode = usb_rndis_netif_cfg.ip_mode;
     /* the info display prints fw_version unconditionally — always fill it */
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+    if (usb_rndis_cellular_info.transport[0] == '\0') {
+        snprintf(usb_rndis_cellular_info.transport, sizeof(usb_rndis_cellular_info.transport), "USB (RNDIS)");
+    }
     snprintf(netif_info->fw_version, sizeof(netif_info->fw_version), "%s",
-             usb_rndis_cellular_info.version);
+             usb_rndis_cellular_info.version[0] ? usb_rndis_cellular_info.version : "-");
 #else
     snprintf(netif_info->fw_version, sizeof(netif_info->fw_version), "-");
 #endif
@@ -688,7 +893,7 @@ int usb_rndis_netif_info(netif_info_t *netif_info)
     memcpy(netif_info->ip_addr, &rndis_netif.ip_addr, sizeof(netif_info->ip_addr));
     memcpy(netif_info->gw, &rndis_netif.gw, sizeof(netif_info->gw));
     memcpy(netif_info->netmask, &rndis_netif.netmask, sizeof(netif_info->netmask));
-#if NETIF_USB_RNDIS_IS_CAT1_MODULE
+#if NETIF_USB_MODEM_AT_IS_ENABLE
     memcpy(&netif_info->cellular_info, &usb_rndis_cellular_info, sizeof(cellular_info_t));
     memcpy(&netif_info->cellular_cfg, &usb_rndis_netif_cfg.cellular_cfg, sizeof(cellular_config_t));
     netif_info->rssi = usb_rndis_cellular_info.rssi;
@@ -699,8 +904,15 @@ int usb_rndis_netif_info(netif_info_t *netif_info)
 netif_state_t usb_rndis_netif_state(void)
 {
     if (netif_get_by_index(rndis_netif.num + 1) != &rndis_netif) return NETIF_STATE_DEINIT;
+    if ((usb_rndis_netif_link_flags & USB_RNDIS_EVENT_UP) == 0 || g_rndis_host_class == NULL) {
+        return NETIF_STATE_DOWN;
+    }
     if (!netif_is_up(&rndis_netif)) return NETIF_STATE_DOWN;
     if (!netif_is_link_up(&rndis_netif)) return NETIF_STATE_DOWN;
+    if (usb_rndis_netif_cfg.ip_mode == NETIF_IP_MODE_DHCP &&
+        ip4_addr_isany_val(*netif_ip4_addr(&rndis_netif))) {
+        return NETIF_STATE_DOWN;
+    }
     return NETIF_STATE_UP;
 }
 
@@ -715,16 +927,40 @@ int usb_rndis_netif_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
     int ret = AICAM_ERROR;
     netif_state_t if_state = NETIF_STATE_DEINIT;
     netif_state_t state_before;
-    /* STATE is a flag read and is queried constantly (status polls, the
-     * service's hardware checks): answer it without the mutex, which a
-     * recovery re-init inside UP can hold for tens of seconds. */
+    /* STATE and INFO are read-only snapshots queried constantly by HTTP/UI
+     * polls: answer them without the ctrl mutex, which NETIF_CMD_UP holds
+     * for up to 45s while waiting for cellular registration + DHCP. */
     if (cmd == NETIF_CMD_STATE) {
         if (param == NULL) return AICAM_ERROR_INVALID_PARAM;
         *(netif_state_t *)param = usb_rndis_netif_state();
         return AICAM_OK;
     }
+    if (cmd == NETIF_CMD_INFO) {
+        return usb_rndis_netif_info((netif_info_t *)param);
+    }
     if (usb_rndis_netif_mutex == NULL) usb_rndis_netif_mutex = osMutexNew(NULL);
     if (usb_rndis_netif_mutex == NULL) return AICAM_ERROR_NO_MEMORY;
+
+    /* REFRESH only queries USB AT (which has its own send/recv mutexes):
+     * avoid hanging HTTP callers for 45s while UP waits on DHCP. */
+    if (cmd == NETIF_CMD_REFRESH) {
+        if (osMutexAcquire(usb_rndis_netif_mutex, 200) != osOK) {
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+            if (modem_device_is_at_ready() && usb_rndis_device_present() &&
+                !usb_cherry_host_is_port_gone()) {
+                return usb_rndis_refresh_modem_info(0);
+            }
+#endif
+            return AICAM_ERROR_BUSY;
+        }
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+        ret = usb_rndis_refresh_modem_info(0);
+#else
+        ret = AICAM_OK;
+#endif
+        osMutexRelease(usb_rndis_netif_mutex);
+        return ret;
+    }
 
     /* Must not run unlocked: NETIF_CMD_UNINIT deletes the mutex, which fails
      * every thread suspended on it — such a caller (e.g. a reconnect attempt
@@ -763,6 +999,13 @@ int usb_rndis_netif_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
             if (ret) break;
             if (if_state == NETIF_STATE_UP) ret = usb_rndis_netif_up();
             break;
+        case NETIF_CMD_REFRESH:
+#if NETIF_USB_MODEM_AT_IS_ENABLE
+            ret = usb_rndis_refresh_modem_info(0);
+#else
+            ret = AICAM_OK;
+#endif
+            break;
         default:
             ret = AICAM_ERROR_INVALID_PARAM;
             break;
@@ -773,7 +1016,7 @@ int usb_rndis_netif_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
      * service so its reconnect monitor stays armed. Without this the
      * LINK_UP that usbh_rndis_run() reports during a recovery re-init
      * cleared link_lost, and a later DHCP failure was never retried. A
-     * fresh session (DEINIT before, e.g. the first CLI "ifconfig ue up")
+     * fresh session (DEINIT before, e.g. the first CLI "ifconfig ur up")
      * reports nothing: that is not a link loss. */
     if (cmd == NETIF_CMD_UP && ret != AICAM_OK && state_before != NETIF_STATE_DEINIT) {
         nm_report_netif_event(NETIF_NAME_USB_RNDIS, NETIF_EVT_LINK_DOWN, NULL);

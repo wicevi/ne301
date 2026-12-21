@@ -1,7 +1,7 @@
 /**
  * @file    usb_cherry.h
- * @brief   CherryUSB bring-up seam for NE301: host on USB2_OTG_HS, device
- *          on USB1_OTG_HS.
+ * @brief   CherryUSB bring-up seam for NE301: host (UE RNDIS) on USB1_OTG_HS.
+ *          USB device side (CDC/RNDIS on Type-C) is disabled / commented out.
  *
  * Replaces the former usb_host_ecm/usbx wrappers as the single app-side
  * entry to the USB stacks. Class-level consumers (RNDIS netif, UVC, ...)
@@ -25,7 +25,7 @@ extern "C" {
 int usb_cherry_osal_ensure(void);
 
 /**
- * @brief Power the USB rail and start the CherryUSB host stack on USB2.
+ * @brief Power the USB rail and start the CherryUSB host stack on USB1.
  * @param event_cb optional bus/device event callback (may be NULL; events
  *                 are logged either way)
  * @return 0 on success
@@ -39,11 +39,25 @@ int usb_cherry_host_init(usbh_event_handler_t event_cb);
  */
 int usb_cherry_host_deinit(void);
 
+/**
+ * @brief Soft-reset the CherryUSB host stack and DWC2/PHY without dropping
+ *        PWR_USB (VBUS). Used to recover from a cold-booting modem's early
+ *        USB PHY glitch/quiesce (port_gone) without power-cycling VBUS devices.
+ * @return 0 on success
+ */
+int usb_cherry_host_soft_reset(void);
+
 /** @brief Non-zero while the host stack is running. */
 int usb_cherry_host_is_inited(void);
+/** @brief Non-zero when DWC2 host quiesced on disconnect/bus error (port_gone). */
+int usb_cherry_host_is_port_gone(void);
+/** @brief Non-zero while a USB device is physically connected on USB1 host. */
+int usb_cherry_host_is_device_connected(void);
+/** @brief Non-zero while the attached USB device has completed enumeration/configuration. */
+int usb_cherry_host_is_device_configured(void);
 
-/* USB device (CDC-ACM console [+ RNDIS NIC]) on USB1_OTG_HS (J21 Type-C) —
- * Custom/Hal/usb/usb_device_composite.c */
+/* USB device APIs kept for linkage; call sites are commented out /
+ * NETIF_USB_DEV_IS_ENABLE=0 (host UE now owns USB1). */
 
 /**
  * @brief Start the USB device with a selectable function set.

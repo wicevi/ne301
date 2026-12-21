@@ -38,6 +38,7 @@
 #include "device_service.h"
 #include "mqtt_service.h"
 #include "webhook_service.h"
+#include "communication_service.h"
 #include "service_init.h"
 #include "wake_scheduler.h"
 #include "nn.h"
@@ -2582,7 +2583,7 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
          * that when all attempted netifs fail (e.g. selected 4G with no SIM),
          * we break out immediately instead of waiting the full budget. */
         if (!mqtt_service_is_running() || !mqtt_service_is_connected()) {
-            uint32_t wait_ms = 30000;
+            uint32_t wait_ms = upload_coordinator_get_network_wait_ms();
             UPLOAD_LOG("upload_one_record: MQTT not ready, waiting up to %lu ms...\r\n",
                    (unsigned long)wait_ms);
             /* Wait for link-up OR all-failed (whichever first). */
@@ -3014,7 +3015,7 @@ static void upload_task(void *arg)
              * power mid-wait. */
             if (osMutexAcquire(g_up.mutex, osWaitForever) == osOK) {
                 g_up.flush_active = AICAM_TRUE;
-                if (wait_for_upload_channel(30000) == AICAM_OK) {
+                if (wait_for_upload_channel(upload_coordinator_get_network_wait_ms()) == AICAM_OK) {
                     do_flush_pass();
                 }
                 g_up.flush_active = AICAM_FALSE;
@@ -3394,6 +3395,23 @@ uint32_t upload_coordinator_get_flush_budget_ms(void)
     return budget;
 }
 
+uint32_t upload_coordinator_get_network_wait_ms(void)
+{
+#if NETIF_CELLULAR_IS_ENABLE
+    communication_type_t req = (communication_type_t)g_up.cfg.upload_comm_type;
+    if (req == COMM_TYPE_CELLULAR) {
+        return 75000u;
+    }
+    if (req == COMM_TYPE_NONE) {
+        communication_type_t pref = communication_get_preferred_type();
+        if (pref == COMM_TYPE_CELLULAR || pref == COMM_TYPE_NONE) {
+            return 75000u;
+        }
+    }
+#endif
+    return 30000u;
+}
+
 aicam_result_t upload_coordinator_reload_config(void)
 {
     if (!g_up.initialized) return AICAM_ERROR_NOT_INITIALIZED;
@@ -3436,7 +3454,7 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
                                              const mqtt_ai_result_t *ai_result)
 {
     aicam_result_t r = AICAM_ERROR;
-    uint32_t wait_ms = 30000;
+    uint32_t wait_ms = upload_coordinator_get_network_wait_ms();
 
     if (g_up.cfg.upload_protocol == UPLOAD_PROTO_MQTT) {
         if (!mqtt_service_is_running() || !mqtt_service_is_connected()) {

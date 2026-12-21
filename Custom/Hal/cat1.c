@@ -41,16 +41,6 @@ int cat1_ppp_enable_recv_isr(uint8_t *buf, uint16_t len)
     return ret;
 }
 
-#if USE_OLD_CAT1
-void HAL_UART7_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
-//     if (huart->Instance == UART7)
-//     { // Adjust for your UART instance
-        if (g_cat1.is_ppp_mode && g_cat1.recv_callback) g_cat1.recv_callback(huart, Size);
-        else ATC_IdleLineCallback(&g_cat1.hAtc, Size);
-    // }
-}
-#endif
-
 static cat1_err_t cat1_write_at(const char *atCmd, char *atResp, int atRespLen,
                                 int timeout, const char *pass_phrase, const char *fail_phrase)
 {

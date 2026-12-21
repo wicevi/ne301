@@ -2,10 +2,9 @@
  * @file    usb_config.h
  * @brief   CherryUSB stack configuration for NE301 (STM32N657).
  *
- * Host bus 0 -> USB2_OTG_HS (DWC2, internal HS PHY, DMA)  [4G modem uplink]
- * Device bus 0 -> USB1_OTG_HS (dormant skeleton; CDC-ACM / CDC-ECM / RNDIS /
- *                UVC device classes are to be added back after the host path
- *                is verified in the field).
+ * Host bus 0 -> USB1_OTG_HS (DWC2, internal HS PHY, DMA)  [UE / 4G modem uplink]
+ * Device side -> disabled (formerly USB1 CDC-ACM + RNDIS "ud"; commented out
+ *                so host UE can own USB1).
  *
  * The vendored library lives in Middlewares/CherryUSB (upstream commit
  * 4885555, 2026-09-11); see Middlewares/CherryUSB/PORTING.md for the N6
@@ -100,7 +99,7 @@
 #define CONFIG_USBHOST_MAX_RHPORTS          1
 #define CONFIG_USBHOST_MAX_EXTHUBS          1
 #define CONFIG_USBHOST_MAX_EHPORTS          4
-#define CONFIG_USBHOST_MAX_INTERFACES       8
+#define CONFIG_USBHOST_MAX_INTERFACES       12
 /* UVC streaming interfaces expose up to ~9 altsettings (bandwidth ladder,
  * measured camera: bAlternateSetting 0..8); overflow aborts enumeration. */
 #define CONFIG_USBHOST_MAX_INTF_ALTSETTINGS 16
@@ -154,6 +153,14 @@
 #endif
 #ifndef CONFIG_USBHOST_RNDIS_ETH_MAX_TX_SIZE
 #define CONFIG_USBHOST_RNDIS_ETH_MAX_TX_SIZE (2048)
+#endif
+#ifndef CONFIG_USBHOST_CDC_NCM_ETH_MAX_RX_SIZE
+#define CONFIG_USBHOST_CDC_NCM_ETH_MAX_RX_SIZE (8192)
+#endif
+#ifndef CONFIG_USBHOST_CDC_NCM_ETH_MAX_TX_SIZE
+/* Large enough for multi-datagram NTB aggregation (Quectel dwNtbOutMaxSize
+ * is typically 16K; keep 8K to bound AXISRAM while packing ~5x 1514 frames). */
+#define CONFIG_USBHOST_CDC_NCM_ETH_MAX_TX_SIZE (8192)
 #endif
 
 #endif /* CHERRYUSB_CONFIG_H */

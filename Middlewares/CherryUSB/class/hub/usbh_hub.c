@@ -16,6 +16,10 @@
 #define HUB_DEBOUNCE_STEP      25
 #define HUB_DEBOUNCE_STABLE    100
 #define DELAY_TIME_AFTER_RESET 200
+extern void usbh_dwc2_reclaim_channels_soft(struct usbh_bus *bus);
+extern void usbh_dwc2_force_port_gone(struct usbh_bus *bus);
+/* After failed enable, ignore the next N connect events (rattling plug). */
+static uint8_t g_hub_skip_connect_events;
 
 #define EXTHUB_FIRST_INDEX 2
 
@@ -520,17 +524,19 @@ static void usbh_hub_events(struct usbh_hub *hub)
 
         USB_LOG_DBG("port %u, status:0x%03x, change:0x%02x\r\n", port + 1, portstatus, portchange);
 
-        /* First, clear all change bits */
+        /* First, clear all change bits.
+         * NE301: never `continue` on clear failure — that re-tries the same
+         * bit forever (control xfer fails when the modem browns out) and
+         * hard-locks the hub thread until IWDG (~16s). Always advance mask. */
         mask = 1;
         feat = HUB_PORT_FEATURE_C_CONNECTION;
-        while (portchange) {
+        while (portchange && mask != 0) {
             if (portchange & mask) {
                 ret = usbh_hub_clear_feature(hub, port + 1, feat);
                 if (ret < 0) {
                     USB_LOG_ERR("Failed to clear port %u, change mask:%04x, errorcode:%d\r\n", port + 1, mask, ret);
-                    continue;
                 }
-                portchange &= (~mask);
+                portchange &= (uint16_t)(~mask);
             }
             mask <<= 1;
             feat++;
@@ -547,6 +553,7 @@ static void usbh_hub_events(struct usbh_hub *hub)
                 ret = usbh_hub_get_portstatus(hub, port + 1, &port_status);
                 if (ret < 0) {
                     USB_LOG_ERR("Failed to read port %u status, errorcode: %d\r\n", port + 1, ret);
+                    usb_osal_msleep(HUB_DEBOUNCE_STEP);
                     continue;
                 }
 
@@ -581,11 +588,22 @@ static void usbh_hub_events(struct usbh_hub *hub)
 
             /* Last, check connect status */
             if (portstatus & HUB_PORT_STATUS_CONNECTION) {
-                hub->bus->event_handler(hub->bus->busid, hub->index, port + 1, USB_INTERFACE_ANY, USBH_EVENT_DEVICE_CONNECTED);
+                if (g_hub_skip_connect_events > 0) {
+                    g_hub_skip_connect_events--;
+                    USB_LOG_WRN("Port %u connect ignored (cooldown %u left)\r\n",
+                                port + 1, g_hub_skip_connect_events);
+                    usbh_dwc2_reclaim_channels_soft(hub->bus);
+                    continue;
+                }
+                /* port_gone may still be set (DISCINT); HPRT reset/enable is
+                 * OK — channel MMIO stays blocked until PENA clears gone. */
 
                 ret = usbh_hub_set_feature(hub, port + 1, HUB_PORT_FEATURE_RESET);
                 if (ret < 0) {
+                    /* Common during modem brown-out under load (-USB_ERR_NOTCONN). */
                     USB_LOG_ERR("Failed to reset port %u, errorcode: %d\r\n", port + 1, ret);
+                    usbh_dwc2_reclaim_channels_soft(hub->bus);
+                    g_hub_skip_connect_events = 8;
                     continue;
                 }
 
@@ -642,23 +660,45 @@ static void usbh_hub_events(struct usbh_hub *hub)
                     child->speed = speed;
                     child->bus = hub->bus;
                     child->mutex = usb_osal_mutex_create();
-                    USB_ASSERT(child->mutex != NULL);
+                    if (child->mutex == NULL) {
+                        /* Under heavy TX + hotplug, mutex alloc can fail; the
+                         * old USB_ASSERT spun forever and tripped IWDG (~16s). */
+                        USB_LOG_ERR("Port %u mutex create failed — skip enumerate\r\n", port + 1);
+                        child->connected = false;
+                        continue;
+                    }
+
+                    /* CONNECTED only after enable+mutex — never on reset alone. */
+                    hub->bus->event_handler(hub->bus->busid, hub->index, port + 1,
+                                            USB_INTERFACE_ANY, USBH_EVENT_DEVICE_CONNECTED);
 
                     USB_LOG_INFO("New %s device on Bus %u, Hub %u, Port %u connected\r\n", speed_table[speed], hub->bus->busid, hub->index, port + 1);
 
                     if (usbh_enumerate(child) < 0) {
                         USB_LOG_ERR("Port %u enumerate fail\r\n", child->port);
+                        usbh_hubport_release(child);
                     }
                 } else {
-                    /** some USB 3.0 ip may failed to enable USB 2.0 port for USB 3.0 device */
+                    /** Port reset OK but ENABLE never asserted (modem brown-out /
+                     *  flaky attach). Do NOT power-cycle or HCCHAR-halt here:
+                     *  after iperf jiggle that path wedged AHB → IWDG. Soft
+                     *  reclaim + skip further connect storms only. */
                     USB_LOG_WRN("Failed to enable port %u\r\n", port + 1);
-
+                    /* Freeze HC MMIO BEFORE release — bounce PCDET must not
+                     * re-open HCINT→HCCHAR during teardown. */
+                    usbh_dwc2_force_port_gone(hub->bus);
+                    child = &hub->child[port];
+                    if (child->connected) {
+                        usbh_hubport_release(child);
+                    }
+                    usbh_dwc2_reclaim_channels_soft(hub->bus);
+                    g_hub_skip_connect_events = 8;
                     continue;
                 }
             } else {
                 child = &hub->child[port];
-                /** release child sources */
                 usbh_hubport_release(child);
+                usbh_dwc2_reclaim_channels_soft(hub->bus);
             }
         }
     }
@@ -716,6 +756,8 @@ int usbh_hub_initialize(struct usbh_bus *bus)
 {
     char thread_name[32] = { 0 };
     struct usbh_hub *hub;
+
+    g_hub_skip_connect_events = 0;
 
     hub = &bus->hcd.roothub;
     hub->connected = true;

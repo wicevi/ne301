@@ -16,8 +16,8 @@
 #include "mm_halow_netif.h"
 #include "w5500_netif.h"
 #include "eg912u_gl_netif.h"
-#include "cat1.h"
 #include "ms_modem.h"
+#include "pwr.h"
 #include "drtc.h"
 #include "iperf_test.h"
 #include "ms_mqtt_client_test.h"
@@ -27,7 +27,14 @@
 #include "icmp_client.h"
 #include "netif_manager.h"
 #include "usb_rndis_netif.h"
+#if NETIF_USB_NCM_IS_ENABLE
+#include "usb_ncm_netif.h"
+#endif
+#if NETIF_USB_DEV_IS_ENABLE || NETIF_USB_RNDIS_IS_ENABLE || NETIF_USB_NCM_IS_ENABLE
 #include "usb_cherry.h"
+#include "usbh_core.h"
+#include "usbh_quectel_at.h"
+#endif
 #include "wifi.h"
 #include "sl_rsi_ble.h"
 #include "rtmp_push_test.h"
@@ -38,6 +45,10 @@
  * agree — catch a drift at compile time, not with a torn string at runtime. */
 _Static_assert(NTP_SERVER_NAME_MAX_LEN == NM_SNTP_SERVER_NAME_MAX_LEN,
                "NTP_SERVER_NAME_MAX_LEN and NM_SNTP_SERVER_NAME_MAX_LEN must match");
+_Static_assert(sizeof(cellular_info_t) == sizeof(modem_info_t),
+               "cellular_info_t and modem_info_t layout must match");
+_Static_assert(sizeof(cellular_config_t) == sizeof(modem_config_t),
+               "cellular_config_t and modem_config_t layout must match");
 
 static ip_addr_t default_dns_server[DNS_MAX_SERVERS] = {
     IPADDR4_INIT(NETIF_DEFAULT_DNS_SERVER1),
@@ -156,6 +167,9 @@ static const if_name_type_t if_name_type_list[] = {
 #if NETIF_USB_RNDIS_IS_ENABLE
     {NETIF_NAME_USB_RNDIS, NETIF_TYPE_4G},
 #endif
+#if NETIF_USB_NCM_IS_ENABLE
+    {NETIF_NAME_USB_NCM, NETIF_TYPE_4G},
+#endif
 #if NETIF_USB_DEV_IS_ENABLE
     {NETIF_NAME_USB_DEV, NETIF_TYPE_ETH},
 #endif
@@ -165,6 +179,8 @@ static const if_name_type_t if_name_type_list[] = {
 };
 
 static osMutexId_t netif_manager_mutex = NULL;
+static const char *s_active_cellular_if = NULL;
+static volatile uint8_t s_cellular_fast_boot = 0;
 static const char *netif_type_str[] = {"local", "wireless", "ethernet", "4g", "unknown"};
 static const char *netif_state_str[] = {"deinit", "down", "up", "unknown"};
 static const char *netif_security_str[] = {"open", "wpa", "wpa2", "wep", "wpa_enterprise", "wpa2_enterprise", "wpa_wpa2_mixed", "wpa3", "wpa3_transition", "wpa3_enterprise", "wpa3_transition_enterprise", "owe", "sae", "unknown"};
@@ -286,8 +302,8 @@ static netif_event_subscriber_t netif_event_cbs[NM_EVT_SUBSCRIBER_MAX];
  * reports on completion. That early LINK_DOWN reached the service as an
  * UNEXPECTED link loss and armed its auto-reconnect; the attempt queued on
  * the driver and ran right after the command, re-initialising an interface
- * the user had just taken down ("ifconfig ue deinit" -> "Auto reconnect: ue"
- * -> "ue up"). LINK_DOWN for a netif being stopped on purpose is therefore
+ * the user had just taken down ("ifconfig ur deinit" -> "Auto reconnect: ur"
+ * -> "ur up"). LINK_DOWN for a netif being stopped on purpose is therefore
  * dropped here: the trailing IF_DOWN carries the intent. Names are copied —
  * callers pass transient buffers (CLI argv). */
 #define NM_STOPPING_IF_MAX 4
@@ -573,7 +589,7 @@ static int netif_manager_cmd(int argc, char* argv[])
     }
 
     if (argc < 3) {
-        LOG_SIMPLE("Usage: ifconfig [name] [cmd]\r\nname: lo/wl/ap/hw/wn/4g/ue \r\ncmd: init/up/down/deinit/cfg/info\r\n");
+        LOG_SIMPLE("Usage: ifconfig [name] [cmd]\r\nname: lo/wl/ap/hw/wn/4g/ur/un/cell \r\ncmd: init/up/down/deinit/cfg/info/refresh\r\n");
         return -1;
     }
 
@@ -592,6 +608,12 @@ static int netif_manager_cmd(int argc, char* argv[])
 #if NETIF_USB_RNDIS_IS_ENABLE
     else if (strcmp(argv[1], NETIF_NAME_USB_RNDIS) == 0) if_name = NETIF_NAME_USB_RNDIS;
 #endif
+#if NETIF_USB_NCM_IS_ENABLE
+    else if (strcmp(argv[1], NETIF_NAME_USB_NCM) == 0) if_name = NETIF_NAME_USB_NCM;
+#endif
+#if NETIF_CELLULAR_IS_ENABLE
+    else if (strcmp(argv[1], NETIF_NAME_CELLULAR) == 0) if_name = NETIF_NAME_CELLULAR;
+#endif
 #if NETIF_USB_DEV_IS_ENABLE
     else if (strcmp(argv[1], NETIF_NAME_USB_DEV) == 0) if_name = NETIF_NAME_USB_DEV;
 #endif
@@ -604,6 +626,7 @@ static int netif_manager_cmd(int argc, char* argv[])
     else if (strcmp(argv[2], "up") == 0) ret = nm_ctrl_netif_up(if_name);
     else if (strcmp(argv[2], "down") == 0) ret = nm_ctrl_netif_down(if_name);
     else if (strcmp(argv[2], "deinit") == 0) ret = nm_ctrl_netif_deinit(if_name);
+    else if (strcmp(argv[2], "refresh") == 0) ret = nm_ctrl_netif_refresh(if_name);
     else if (strcmp(argv[2], "info") == 0) {
         nm_print_netif_info(if_name, NULL);
         ret = 0;
@@ -612,13 +635,17 @@ static int netif_manager_cmd(int argc, char* argv[])
 #if NETIF_WIFI_HALOW_IS_ENABLE
             && strcmp(if_name, NETIF_NAME_WIFI_HALOW)
 #endif
-            && strcmp(if_name, NETIF_NAME_4G_CAT1) && strcmp(if_name, NETIF_NAME_ETH_WAN)) {
-            LOG_SIMPLE("Only wl/ap/hw/4g/wn support cfg cmd\r\n");
+            && strcmp(if_name, NETIF_NAME_4G_CAT1)
+            && strcmp(if_name, NETIF_NAME_USB_RNDIS)
+            && strcmp(if_name, NETIF_NAME_USB_NCM)
+            && strcmp(if_name, NETIF_NAME_CELLULAR)
+            && strcmp(if_name, NETIF_NAME_ETH_WAN)) {
+            LOG_SIMPLE("Only wl/ap/hw/4g/ur/un/cell/wn support cfg cmd\r\n");
             return -1;
         }
         if (argc < 4) {
             LOG_SIMPLE("Usage: ifconfig [name] cfg [ssid] [pw]\r\nname: wl/ap\r\n");
-            LOG_SIMPLE("Usage: ifconfig [name] cfg [apn]\r\nname: 4g\r\n");
+            LOG_SIMPLE("Usage: ifconfig [name] cfg [apn]\r\nname: 4g/ur/un/cell\r\n");
             LOG_SIMPLE("Usage: ifconfig [name] cfg [ip_addr] [gw] [netmask]\r\nname: wn\r\n");
 #if NETIF_WIFI_HALOW_IS_ENABLE
             LOG_SIMPLE("Usage: ifconfig hw cfg reg <CC>\r\n");
@@ -675,8 +702,12 @@ static int netif_manager_cmd(int argc, char* argv[])
                 memset(if_cfg.wireless_cfg.pw, 0, NETIF_PW_VALUE_SIZE);
                 if_cfg.wireless_cfg.security = WIRELESS_OPEN;
             }
-        } else if (strcmp(if_name, NETIF_NAME_4G_CAT1) == 0) {
-            strncpy(if_cfg.cellular_cfg.apn, argv[3], sizeof(if_cfg.cellular_cfg.apn));
+        } else if (strcmp(if_name, NETIF_NAME_4G_CAT1) == 0 ||
+                   strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0 ||
+                   strcmp(if_name, NETIF_NAME_USB_NCM) == 0 ||
+                   strcmp(if_name, NETIF_NAME_CELLULAR) == 0) {
+            strncpy(if_cfg.cellular_cfg.apn, argv[3], sizeof(if_cfg.cellular_cfg.apn) - 1);
+            if_cfg.cellular_cfg.apn[sizeof(if_cfg.cellular_cfg.apn) - 1] = '\0';
         } else if (strcmp(if_name, NETIF_NAME_ETH_WAN) == 0) {
             if_cfg.ip_mode = NETIF_IP_MODE_STATIC;
             // parse ip_addr, gw, netmask, from argv (192.168.1.100 192.168.1.1 255.255.255.0)
@@ -1036,6 +1067,12 @@ void netif_manager_change_default_if(void)
         }
     }
     
+#if NETIF_CELLULAR_IS_ENABLE
+    if (if_name != NULL && strcmp(if_name, NETIF_NAME_CELLULAR) == 0) {
+        if_name = nm_cellular_get_active_if();
+    }
+#endif
+
     if (if_name != NULL) {
 #if NETIF_ETH_WAN_IS_ENABLE
         if (strcmp(if_name, NETIF_NAME_ETH_WAN) == 0) default_if = w5500_netif_ptr();
@@ -1047,6 +1084,10 @@ void netif_manager_change_default_if(void)
 #endif
 #if NETIF_USB_RNDIS_IS_ENABLE
         if (strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0) default_if = usb_rndis_netif_ptr();
+        else
+#endif
+#if NETIF_USB_NCM_IS_ENABLE
+        if (strcmp(if_name, NETIF_NAME_USB_NCM) == 0) default_if = usb_ncm_netif_ptr();
         else
 #endif
         if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) default_if = sl_net_client_netif_ptr();
@@ -1126,6 +1167,230 @@ void netif_manager_change_nat_route(void)
 }
 #endif
 
+/* ==================== Adaptive Cellular Resolver (USB > UART) ==================== */
+
+static const char *nm_cellular_resolve_active(void)
+{
+    if (s_active_cellular_if != NULL) {
+        return s_active_cellular_if;
+    }
+#if NETIF_USB_NCM_IS_ENABLE
+    if (usb_ncm_netif_ptr() != NULL) {
+        s_active_cellular_if = NETIF_NAME_USB_NCM;
+        return s_active_cellular_if;
+    }
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+    if (usb_rndis_netif_ptr() != NULL) {
+        s_active_cellular_if = NETIF_NAME_USB_RNDIS;
+        return s_active_cellular_if;
+    }
+#endif
+#if NETIF_4G_CAT1_IS_ENABLE
+    if (eg912u_netif_state() != NETIF_STATE_DEINIT) {
+        s_active_cellular_if = NETIF_NAME_4G_CAT1;
+        return s_active_cellular_if;
+    }
+#endif
+    return NULL;
+}
+
+const char *nm_cellular_get_active_if(void)
+{
+    return nm_cellular_resolve_active();
+}
+
+int nm_cellular_is_usb_active(void)
+{
+    const char *active = nm_cellular_resolve_active();
+    if (active == NULL) return 0;
+#if NETIF_USB_NCM_IS_ENABLE
+    if (strcmp(active, NETIF_NAME_USB_NCM) == 0) return 1;
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+    if (strcmp(active, NETIF_NAME_USB_RNDIS) == 0) return 1;
+#endif
+    return 0;
+}
+
+void nm_cellular_set_fast_boot(uint8_t enable)
+{
+    s_cellular_fast_boot = enable ? 1U : 0U;
+}
+
+uint8_t nm_cellular_is_fast_boot(void)
+{
+    return s_cellular_fast_boot;
+}
+
+#if NETIF_CELLULAR_IS_ENABLE
+static int nm_cellular_init_auto(void)
+{
+    int ret = AICAM_ERROR_UNAVAILABLE;
+
+    /* 0. If USB cellular shares PWR_HALOW_NAME, refuse probe while HaLow owns it. */
+#if NETIF_WIFI_HALOW_IS_ENABLE
+    int halow_active = (nm_get_netif_state(NETIF_NAME_WIFI_HALOW) != NETIF_STATE_DEINIT);
+    if (halow_active && strcmp(PWR_USB_CELLULAR_NAME, PWR_HALOW_NAME) == 0) {
+        LOG_DRV_INFO("cell: skipping cellular init because HaLow owns shared %s rail", PWR_HALOW_NAME);
+        return AICAM_ERROR_UNAVAILABLE;
+    }
+#endif
+
+    /* 1. If a USB cellular netif is already initialized, bind to it immediately. */
+#if NETIF_USB_NCM_IS_ENABLE
+    if (usb_ncm_netif_ptr() != NULL) {
+        s_active_cellular_if = NETIF_NAME_USB_NCM;
+        return AICAM_OK;
+    }
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+    if (usb_rndis_netif_ptr() != NULL) {
+        s_active_cellular_if = NETIF_NAME_USB_RNDIS;
+        return AICAM_OK;
+    }
+#endif
+
+    /* 2. USB priority > UART: power module via PWR_USB_CELLULAR_NAME + USB1 host (PWR_USB) and probe NCM/RNDIS. */
+#if NETIF_USB_NCM_IS_ENABLE || NETIF_USB_RNDIS_IS_ENABLE
+    pwr_manager_acquire(pwr_manager_get_handle(PWR_USB_CELLULAR_NAME));
+    if (usb_cherry_host_init(NULL) == 0) {
+        const char *found_usb_if = NULL;
+        uint32_t elapsed = 0;
+        uint32_t stage_start = 0;
+        uint32_t connect_tick = 0;
+        uint32_t cfg_tick = 0;
+        uint8_t dev_seen = 0;
+        uint8_t cfg_seen = 0;
+        uint8_t tried_usbnet_switch = 0;
+        uint8_t port_gone_retries = 0;
+
+        LOG_DRV_INFO("cell: probing USB1 for cellular module (USB priority > UART)...");
+        while (elapsed < 36000U) {
+#if NETIF_USB_NCM_IS_ENABLE
+            if (usbh_find_class_instance("/dev/cdc_ncm") != NULL) {
+                found_usb_if = NETIF_NAME_USB_NCM;
+                break;
+            }
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+            if (usbh_find_class_instance("/dev/rndis") != NULL) {
+                found_usb_if = NETIF_NAME_USB_RNDIS;
+                break;
+            }
+#endif
+            /* Cold-booting USB cellular modules (e.g. RG155UC BootROM -> main FW
+             * handover or usbnet switch reboot) briefly glitch/disconnect USB,
+             * which triggers DWC2 port_gone (NVIC disabled) until host re-init. */
+            if (usb_cherry_host_is_port_gone() && port_gone_retries < 5) {
+                port_gone_retries++;
+                LOG_DRV_WARN("cell: USB1 host quiesced (port_gone) during probe, soft-resetting host (%u/5)",
+                             (unsigned)port_gone_retries);
+                osDelay(1000);
+                if (usb_cherry_host_soft_reset() != 0) {
+                    LOG_DRV_ERROR("cell: USB1 host soft reset failed");
+                    break;
+                }
+                elapsed += 1800U;
+                stage_start = elapsed;
+                dev_seen = 0;
+                cfg_seen = 0;
+                continue;
+            }
+
+            if (!dev_seen && (usb_cherry_host_is_device_connected() || usbh_quectel_at_is_ready())) {
+                dev_seen = 1;
+                connect_tick = elapsed;
+                LOG_DRV_INFO("cell: USB1 device attached at %lu ms, waiting for net class...", (unsigned long)elapsed);
+            }
+            if (!cfg_seen && usb_cherry_host_is_device_configured()) {
+                cfg_seen = 1;
+                cfg_tick = elapsed;
+            }
+
+            /* If a Quectel USB AT port appeared without NCM/RNDIS (e.g. modem
+             * stuck in ECM/MBIM), auto-switch usbnet to NCM (or RNDIS fallback). */
+            if (!tried_usbnet_switch && usbh_quectel_at_is_ready() &&
+                ((cfg_seen && (elapsed - cfg_tick) >= 2000U) || (elapsed - connect_tick) >= 3500U)) {
+                tried_usbnet_switch = 1;
+                LOG_DRV_WARN("cell: USB AT present without NCM/RNDIS — attempting usbnet switch");
+                if (modem_device_init_usb(2000) == MODEM_OK) {
+                    int sw = modem_device_set_usbnet_mode(MODEM_USBNET_NCM, 1);
+                    if (sw != MODEM_OK) {
+                        sw = modem_device_set_usbnet_mode(MODEM_USBNET_RNDIS, 1);
+                    }
+                    modem_device_deinit();
+                    if (sw == MODEM_OK) {
+                        LOG_DRV_INFO("cell: switched modem usbnet mode, waiting for re-enumerate...");
+                        elapsed = 0;
+                        stage_start = 0;
+                        dev_seen = 0;
+                        cfg_seen = 0;
+                        port_gone_retries = 0;
+                        osDelay(1000);
+                        continue;
+                    }
+                }
+            }
+
+            /* Stage 1 timeout: if BootROM USB activity was seen (port_gone_retries > 0),
+             * give cold-booting 5G/RedCap Linux modems (e.g. RG155UC ~20s from 0V)
+             * up to 24s to present main composite USB; otherwise keep 12s fast fail. */
+            uint32_t stage1_timeout = (port_gone_retries > 0) ? 24000U : 12000U;
+            if (!dev_seen && (elapsed - stage_start) >= stage1_timeout) {
+                break;
+            }
+            /* Stage 2 timeout: device configured without any cellular interface. */
+            if (cfg_seen && !usbh_quectel_at_is_ready() && (elapsed - cfg_tick) >= 3500U) {
+                break;
+            }
+            if (dev_seen && (elapsed - connect_tick) >= 12000U) {
+                break;
+            }
+            osDelay(100);
+            elapsed += 100;
+        }
+
+        if (found_usb_if != NULL) {
+            LOG_DRV_INFO("cell: detected USB cellular interface '%s'", found_usb_if);
+            ret = netif_manager_ctrl(found_usb_if, NETIF_CMD_INIT, NULL);
+            /* Drop temporary probe ref after netif init has taken its own module power ref. */
+            pwr_manager_release(pwr_manager_get_handle(PWR_USB_CELLULAR_NAME));
+            if (ret == AICAM_OK) {
+                s_active_cellular_if = found_usb_if;
+                return AICAM_OK;
+            }
+            LOG_DRV_WARN("cell: USB '%s' init failed (ret=%d)", found_usb_if, ret);
+        } else {
+            LOG_DRV_INFO("cell: no USB cellular module found on USB1, releasing USB host");
+            usb_cherry_host_deinit();
+            pwr_manager_release(pwr_manager_get_handle(PWR_USB_CELLULAR_NAME));
+        }
+    } else {
+        pwr_manager_release(pwr_manager_get_handle(PWR_USB_CELLULAR_NAME));
+    }
+#endif
+
+    /* 3. UART7 fallback ("4g"): always uses PWR_CAT1, exclusive with HaLow. */
+#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_WIFI_HALOW_IS_ENABLE
+    if (halow_active) {
+        LOG_DRV_INFO("cell: skipping UART7 '4g' fallback because HaLow owns shared PWR_CAT1 rail");
+        return AICAM_ERROR_UNAVAILABLE;
+    }
+#endif
+    LOG_DRV_INFO("cell: falling back to UART7 cellular interface '4g'");
+    ret = netif_manager_ctrl(NETIF_NAME_4G_CAT1, NETIF_CMD_INIT, NULL);
+    if (ret == AICAM_OK) {
+        s_active_cellular_if = NETIF_NAME_4G_CAT1;
+        return AICAM_OK;
+    }
+#endif
+
+    return ret;
+}
+#endif /* NETIF_CELLULAR_IS_ENABLE */
+
 int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
 {   
     int ret = -1;
@@ -1134,6 +1399,75 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
     netif_info_t *netif_info = NULL;
     netif_state_t last_state = NETIF_STATE_MAX;
     if (netif_manager_mutex == NULL) return AICAM_ERROR_NOT_INITIALIZED;
+    if (if_name == NULL) return AICAM_ERROR_INVALID_PARAM;
+
+#if NETIF_CELLULAR_IS_ENABLE
+    /* Logical adaptive cellular alias "cell": resolve to active physical netif
+     * ("un" > "ur" > "4g") and dispatch cleanly on the real netif name. */
+    if (strcmp(if_name, NETIF_NAME_CELLULAR) == 0) {
+        const char *active = nm_cellular_resolve_active();
+        if (cmd == NETIF_CMD_INIT) {
+            return nm_cellular_init_auto();
+        }
+        if (cmd == NETIF_CMD_STATE) {
+            if (param == NULL) return AICAM_ERROR_INVALID_PARAM;
+            if (active == NULL) {
+                *(netif_state_t *)param = NETIF_STATE_DEINIT;
+                return AICAM_OK;
+            }
+            return netif_manager_ctrl(active, NETIF_CMD_STATE, param);
+        }
+        if (cmd == NETIF_CMD_UP) {
+            if (active == NULL) {
+                ret = nm_cellular_init_auto();
+                if (ret != AICAM_OK) return ret;
+                active = nm_cellular_resolve_active();
+                if (active == NULL) return AICAM_ERROR_UNAVAILABLE;
+            }
+            ret = netif_manager_ctrl(active, NETIF_CMD_UP, param);
+#if NETIF_USB_NCM_IS_ENABLE && NETIF_USB_RNDIS_IS_ENABLE
+            /* If the bound USB netif failed and the other USB class is now
+             * present (e.g. module swapped NCM <-> RNDIS), re-probe once. */
+            if (ret != AICAM_OK &&
+                ((strcmp(active, NETIF_NAME_USB_NCM) == 0 && usbh_find_class_instance("/dev/rndis") != NULL) ||
+                 (strcmp(active, NETIF_NAME_USB_RNDIS) == 0 && usbh_find_class_instance("/dev/cdc_ncm") != NULL))) {
+                (void)netif_manager_ctrl(active, NETIF_CMD_UNINIT, NULL);
+                if (nm_cellular_init_auto() == AICAM_OK) {
+                    active = nm_cellular_resolve_active();
+                    if (active != NULL) {
+                        ret = netif_manager_ctrl(active, NETIF_CMD_UP, param);
+                    }
+                }
+            }
+#endif
+            return ret;
+        }
+        if (active == NULL) {
+            if (cmd == NETIF_CMD_DOWN || cmd == NETIF_CMD_UNINIT) {
+                return AICAM_OK;
+            }
+            if (cmd == NETIF_CMD_INFO && param != NULL) {
+                netif_info_t *info = (netif_info_t *)param;
+                memset(info, 0, sizeof(*info));
+                info->if_name = NETIF_NAME_CELLULAR;
+                info->type = NETIF_TYPE_4G;
+                info->state = NETIF_STATE_DEINIT;
+                info->cellular_info.csq_value = 99;
+                info->cellular_info.ber_value = 99;
+                info->cellular_info.rssi = -113;
+                info->cellular_info.arfcn = -1;
+                info->cellular_info.pci = -1;
+                info->cellular_info.rsrp = MODEM_RF_VALUE_INVALID;
+                info->cellular_info.rsrq = MODEM_RF_VALUE_INVALID;
+                info->cellular_info.sinr = MODEM_RF_VALUE_INVALID;
+                return AICAM_OK;
+            }
+            return AICAM_ERROR_NOT_INITIALIZED;
+        }
+        return netif_manager_ctrl(active, cmd, param);
+    }
+#endif
+
     bool controlled_stop = (cmd == NETIF_CMD_DOWN || cmd == NETIF_CMD_UNINIT);
     if (controlled_stop) nm_if_stop_mark(if_name);
     
@@ -1150,6 +1484,11 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
     } else if (strcmp(if_name, NETIF_NAME_4G_CAT1) == 0) {
         eg912u_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
         ret = eg912u_netif_ctrl(if_name, cmd, param);
+        if (ret == 0 && (cmd == NETIF_CMD_INIT || cmd == NETIF_CMD_UP)) {
+            s_active_cellular_if = NETIF_NAME_4G_CAT1;
+        } else if (cmd == NETIF_CMD_UNINIT && s_active_cellular_if && strcmp(s_active_cellular_if, NETIF_NAME_4G_CAT1) == 0) {
+            s_active_cellular_if = NULL;
+        }
 #endif
 #if NETIF_ETH_WAN_IS_ENABLE
     } else if (strcmp(if_name, NETIF_NAME_ETH_WAN) == 0) {
@@ -1159,7 +1498,38 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
 #if NETIF_USB_RNDIS_IS_ENABLE
     } else if (strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0) {
         usb_rndis_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
-        ret = usb_rndis_netif_ctrl(if_name, cmd, param);
+#if NETIF_USB_NCM_IS_ENABLE
+        if (cmd == NETIF_CMD_INIT && usb_ncm_netif_ptr() != NULL) {
+            LOG_DRV_ERROR("ur: 'un' is active — ifconfig un deinit first (shared USB1 host)");
+            ret = AICAM_ERROR_BUSY;
+        } else
+#endif
+        {
+            ret = usb_rndis_netif_ctrl(if_name, cmd, param);
+        }
+        if (ret == 0 && (cmd == NETIF_CMD_INIT || cmd == NETIF_CMD_UP)) {
+            s_active_cellular_if = NETIF_NAME_USB_RNDIS;
+        } else if (cmd == NETIF_CMD_UNINIT && s_active_cellular_if && strcmp(s_active_cellular_if, NETIF_NAME_USB_RNDIS) == 0) {
+            s_active_cellular_if = NULL;
+        }
+#endif
+#if NETIF_USB_NCM_IS_ENABLE
+    } else if (strcmp(if_name, NETIF_NAME_USB_NCM) == 0) {
+        usb_ncm_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
+#if NETIF_USB_RNDIS_IS_ENABLE
+        if (cmd == NETIF_CMD_INIT && usb_rndis_netif_ptr() != NULL) {
+            LOG_DRV_ERROR("un: 'ur' is active — ifconfig ur deinit first (shared USB1 host)");
+            ret = AICAM_ERROR_BUSY;
+        } else
+#endif
+        {
+            ret = usb_ncm_netif_ctrl(if_name, cmd, param);
+        }
+        if (ret == 0 && (cmd == NETIF_CMD_INIT || cmd == NETIF_CMD_UP)) {
+            s_active_cellular_if = NETIF_NAME_USB_NCM;
+        } else if (cmd == NETIF_CMD_UNINIT && s_active_cellular_if && strcmp(s_active_cellular_if, NETIF_NAME_USB_NCM) == 0) {
+            s_active_cellular_if = NULL;
+        }
 #endif
 #if NETIF_USB_DEV_IS_ENABLE
     } else if (strcmp(if_name, NETIF_NAME_USB_DEV) == 0) {
@@ -1302,9 +1672,6 @@ void netif_manager_register_commands(void)
 {
     wifi_mode_process();
     driver_cmd_register_callback("ifconfig", ifconfig_cmd_register);
-#if USE_OLD_CAT1
-    driver_cmd_register_callback(CAT1_DEVICE_NAME, cat1_cmd_register);
-#endif
     driver_cmd_register_callback("modem", modem_device_register);
     iperf_test_register();
     ms_mqtt_client_test_register();
@@ -1454,6 +1821,8 @@ void nm_print_netif_info(const char *if_name, netif_info_t *netif_info)
             printf("MAX CLIENT NUM: %d\r\n", netif_info->wireless_cfg.max_client_num);
         }
     } else if (netif_info->type == NETIF_TYPE_4G) {
+        printf("TRANSPORT: %s\r\n", netif_info->cellular_info.transport[0] ? netif_info->cellular_info.transport : "-");
+        printf("MANUFACTURER: %s\r\n", netif_info->cellular_info.manufacturer[0] ? netif_info->cellular_info.manufacturer : "-");
         printf("MODEL: %s\r\n", netif_info->cellular_info.model_name);
         printf("IMEI: %s\r\n", netif_info->cellular_info.imei);
         printf("APN CONTEXT ID: %d\r\n", netif_info->cellular_cfg.apn_context_id);
@@ -1475,8 +1844,21 @@ void nm_print_netif_info(const char *if_name, netif_info_t *netif_info)
         printf("CSQ LEVEL: %d\r\n", netif_info->cellular_info.csq_level);
         printf("PLMN ID: %s\r\n", netif_info->cellular_info.plmn_id);
         printf("CELL ID: %s\r\n", netif_info->cellular_info.cell_id);
-        printf("LAC: %s\r\n", netif_info->cellular_info.lac);
+        printf("LAC/TAC: %s\r\n", netif_info->cellular_info.lac);
         printf("NETWORK TYPE: %s\r\n", netif_info->cellular_info.network_type);
+        printf("BAND: %s\r\n", netif_info->cellular_info.band[0] ? netif_info->cellular_info.band : "-");
+        printf("DUPLEX: %s\r\n", netif_info->cellular_info.duplex_mode[0] ? netif_info->cellular_info.duplex_mode : "-");
+        printf("BANDWIDTH: %s\r\n", netif_info->cellular_info.bandwidth[0] ? netif_info->cellular_info.bandwidth : "-");
+        if (netif_info->cellular_info.arfcn >= 0) printf("ARFCN: %ld\r\n", (long)netif_info->cellular_info.arfcn);
+        else printf("ARFCN: -\r\n");
+        if (netif_info->cellular_info.pci >= 0) printf("PCI: %ld\r\n", (long)netif_info->cellular_info.pci);
+        else printf("PCI: -\r\n");
+        if (netif_info->cellular_info.rsrp != MODEM_RF_VALUE_INVALID) printf("RSRP: %ld dBm\r\n", (long)netif_info->cellular_info.rsrp);
+        else printf("RSRP: -\r\n");
+        if (netif_info->cellular_info.rsrq != MODEM_RF_VALUE_INVALID) printf("RSRQ: %ld dB\r\n", (long)netif_info->cellular_info.rsrq);
+        else printf("RSRQ: -\r\n");
+        if (netif_info->cellular_info.sinr != MODEM_RF_VALUE_INVALID) printf("SINR: %ld dB\r\n", (long)netif_info->cellular_info.sinr);
+        else printf("SINR: -\r\n");
         printf("REG STATUS: %s\r\n", netif_info->cellular_info.registration_status);
     }
     if (netif_info->type == NETIF_TYPE_WIRELESS || netif_info->type == NETIF_TYPE_4G) printf("RSSI: %ddBm\r\n", netif_info->rssi);
@@ -1723,14 +2105,20 @@ static int nm_is_uplink_netif(const char *if_name)
             || strcmp(if_name, NETIF_NAME_ETH_WAN) == 0
             || strcmp(if_name, NETIF_NAME_WIFI_HALOW) == 0
             || strcmp(if_name, NETIF_NAME_4G_CAT1) == 0
+#if NETIF_CELLULAR_IS_ENABLE
+            || strcmp(if_name, NETIF_NAME_CELLULAR) == 0
+#endif
 #if NETIF_USB_RNDIS_IS_ENABLE
             || strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0
+#endif
+#if NETIF_USB_NCM_IS_ENABLE
+            || strcmp(if_name, NETIF_NAME_USB_NCM) == 0
 #endif
             );
 }
 
 /// @brief Reset lwip DNS servers to the boot defaults
-/// @details lwip's DHCP client (wl/wn/ue) and the PoE static config write
+/// @details lwip's DHCP client (wl/wn/ur/un) and the PoE static config write
 ///          network-local DNS servers into the global resolver and never clear
 ///          them on teardown. Without this reset, switching networks keeps the
 ///          previous network's DNS alive, which is unreachable from the new
@@ -1783,6 +2171,19 @@ int nm_ctrl_netif_deinit(const char *if_name)
     return AICAM_OK;
 }
 
+int nm_ctrl_netif_refresh(const char *if_name)
+{
+    int ret = 0;
+    if (if_name == NULL) return AICAM_ERROR_INVALID_PARAM;
+
+    ret = netif_manager_ctrl(if_name, NETIF_CMD_REFRESH, NULL);
+    if (ret != 0) {
+        LOG_DRV_ERROR("refresh netif failed(ret = %d)!", ret);
+        return ret;
+    }
+    return AICAM_OK;
+}
+
 /// @brief Get default network interface name currently in use by system
 /// @param None
 /// @return Default network interface name
@@ -1814,6 +2215,15 @@ int nm_ctrl_set_default_netif(const char *if_name)
 {
     netif_state_t state = NETIF_STATE_MAX;
     if (if_name == NULL) return AICAM_ERROR_INVALID_PARAM;
+
+#if NETIF_CELLULAR_IS_ENABLE
+    if (strcmp(if_name, NETIF_NAME_CELLULAR) == 0) {
+        const char *active = nm_cellular_resolve_active();
+        if (active != NULL) {
+            if_name = active;
+        }
+    }
+#endif
 
     state = nm_get_netif_state(if_name);
     if (state >= NETIF_STATE_MAX) return AICAM_ERROR_INVALID_PARAM;

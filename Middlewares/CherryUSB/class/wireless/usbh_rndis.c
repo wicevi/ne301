@@ -478,6 +478,16 @@ static int usbh_rndis_disconnect(struct usbh_hubport *hport, uint8_t intf)
     struct usbh_rndis *rndis_class = (struct usbh_rndis *)hport->config.intf[intf].priv;
 
     if (rndis_class) {
+        /* Same as NCM: unpublish before kill so rx thread cannot re-submit
+         * against a class we are about to memset (USB jiggle under load). */
+        rndis_class->connect_status = false;
+        if (hport->config.intf[intf].devname[0] != '\0') {
+            USB_LOG_INFO("Unregister RNDIS Class:%s\r\n", hport->config.intf[intf].devname);
+            hport->config.intf[intf].devname[0] = '\0';
+            usbh_rndis_stop(rndis_class);
+        }
+        hport->config.intf[intf].priv = NULL;
+
         if (rndis_class->bulkin) {
             usbh_kill_urb(&rndis_class->bulkin_urb);
         }
@@ -490,11 +500,11 @@ static int usbh_rndis_disconnect(struct usbh_hubport *hport, uint8_t intf)
         //     usbh_kill_urb(&rndis_class->intin_urb);
         // }
 
-        if (hport->config.intf[intf].devname[0] != '\0') {
-            usb_osal_thread_schedule_other();
-            USB_LOG_INFO("Unregister RNDIS Class:%s\r\n", hport->config.intf[intf].devname);
-            usbh_rndis_stop(rndis_class);
-        }
+        rndis_class->bulkin = NULL;
+        rndis_class->bulkout = NULL;
+        rndis_class->hport = NULL;
+
+        usb_osal_msleep(50);
 
         memset(rndis_class, 0, sizeof(struct usbh_rndis));
     }
@@ -546,9 +556,17 @@ find_class:
 
     g_rndis_rx_length = 0;
     while (1) {
-        usbh_bulk_urb_fill(&g_rndis_class.bulkin_urb, g_rndis_class.hport, g_rndis_class.bulkin, g_rndis_rx_buffer, CONFIG_USBHOST_RNDIS_ETH_MAX_RX_SIZE, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+        if (g_rndis_class.hport == NULL || g_rndis_class.bulkin == NULL ||
+            !g_rndis_class.hport->connected) {
+            goto find_class;
+        }
+        usbh_bulk_urb_fill(&g_rndis_class.bulkin_urb, g_rndis_class.hport, g_rndis_class.bulkin,
+                           g_rndis_rx_buffer, CONFIG_USBHOST_RNDIS_ETH_MAX_RX_SIZE, 1000, NULL, NULL);
         ret = usbh_submit_urb(&g_rndis_class.bulkin_urb);
         if (ret < 0) {
+            if (ret == -USB_ERR_TIMEOUT) {
+                continue;
+            }
             /* NE301 local patch: in dwc2 buffer-dma mode every bulk-IN poll
              * of an IDLE modem returns -NAK from the controller driver (by
              * design — see usb_hc_dwc2.c HCINT_NAK). Treat it as "no data
@@ -558,18 +576,17 @@ find_class:
                 usb_osal_msleep(1);
                 continue;
             }
-            /* NE301 local patch: any other submit error used to end the rx
-             * thread for good while the netif stayed "up" — no rx, no
-             * LINK_DOWN, nothing ever recovered (iperf -> dead link). The
-             * device being gone is the unplug path (the class disconnect
-             * reports LINK_DOWN itself); with the device still enumerated
-             * this is a host-side fault (stall, I/O, -BUSY): report it so
-             * the netif driver takes the link down and the service's
-             * auto-reconnect re-initialises the driver. */
-            if (usbh_rndis_rx_device_gone()) {
-                USB_LOG_WRN("rndis rx diag: device gone (submit %d), rx thread exits\r\n", ret);
+            /* -USB_ERR_NOTCONN (-4): HPRT.PCSTS cleared while software may
+             * still think the class is present — treat as disconnect, not a
+             * host I/O fault. Take link down so ue-up / auto-reconnect can
+             * rebuild; exit this rx thread (usbh_rndis_run starts a new one). */
+            if (ret == -USB_ERR_NOTCONN || ret == -USB_ERR_SHUTDOWN || usbh_rndis_rx_device_gone()) {
+                USB_LOG_WRN("rndis rx diag: device/port gone (submit %d), link down\r\n", ret);
+                usbh_rndis_rx_fault(ret);
                 goto delete;
             }
+            /* Other submit errors (stall, I/O, -BUSY) while the class is still
+             * present: report link fault so auto-reconnect can rebuild. */
             USB_LOG_ERR("rndis rx diag: bulk submit err %d, reporting link fault\r\n", ret);
             usbh_rndis_rx_fault(ret);
             break;
@@ -691,7 +708,8 @@ int usbh_rndis_eth_output(uint32_t buflen)
 
     USB_LOG_DBG("txlen:%d\r\n", len);
 
-    usbh_bulk_urb_fill(&g_rndis_class.bulkout_urb, g_rndis_class.hport, g_rndis_class.bulkout, g_rndis_tx_buffer, len, USB_OSAL_WAITING_FOREVER, NULL, NULL);
+    /* Finite TX timeout: disconnect mid-URB must not hang ue_tx forever. */
+    usbh_bulk_urb_fill(&g_rndis_class.bulkout_urb, g_rndis_class.hport, g_rndis_class.bulkout, g_rndis_tx_buffer, len, 2000, NULL, NULL);
     return usbh_submit_urb(&g_rndis_class.bulkout_urb);
 }
 

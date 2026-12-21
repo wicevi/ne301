@@ -7,6 +7,7 @@
 #include "usbh_hub.h"
 #include "usb_dwc2_reg.h"
 #include "usb_dwc2_param.h"
+#include "stm32n6xx_hal.h"
 
 #define USB_OTG_GLB     ((DWC2_GlobalTypeDef *)(bus->hcd.reg_base))
 #define USB_OTG_PCGCCTL *(__IO uint32_t *)((uint32_t)bus->hcd.reg_base + USB_OTG_PCGCCTL_BASE)
@@ -20,8 +21,14 @@ struct dwc2_chan {
     uint32_t xferlen;
     uint8_t chidx;
     bool inuse;
+    /* Timeout/kill skipped HCCHAR-halt during disconnect; recycle after
+     * soft reclaim / port reset. */
+    bool hw_zombie;
     bool do_ssplit;
     bool do_csplit;
+    uint8_t ep_is_in; /* shadow EPDIR for IRQ dispatch */
+    uint8_t ep_type;  /* USB_ENDPOINT_TYPE_* — skip HFNUM for bulk */
+    uint32_t hcchar_shadow; /* write-only HCCHAR shadow */
     uint8_t hub_addr;
     uint8_t hub_port;
     uint16_t ssplit_frame;
@@ -34,10 +41,62 @@ struct dwc2_hcd {
     volatile bool port_csc;
     volatile bool port_pec;
     volatile bool port_occ;
+    /* Disconnect/quiesce freeze: skip further host-channel programming until
+     * reset_port / recover clears it. (Not an AHB lockup — scheduling/IRQ.) */
+    volatile bool port_gone;
     struct dwc2_hw_params hw_params;
     struct dwc2_user_params user_params;
     struct dwc2_chan chan_pool[16];
 } g_dwc2_hcd[CONFIG_USBHOST_MAX_BUS];
+
+static inline int dwc2_host_channels_safe(struct usbh_bus *bus)
+{
+    if (bus == NULL) {
+        return 0;
+    }
+    return g_dwc2_hcd[bus->hcd.hcd_id].port_gone ? 0 : 1;
+}
+
+/** Freeze host: mask NVIC, wake waiters, zero USB MMIO. Safe on a dead PHY. */
+static void dwc2_bus_quiesce_no_mmio(struct usbh_bus *bus)
+{
+    size_t flags;
+    uint8_t nchan;
+    uint8_t i;
+
+    if (bus == NULL) {
+        return;
+    }
+    g_dwc2_hcd[bus->hcd.hcd_id].port_gone = true;
+    /* Must set CSC BEFORE waking the hub so hub sees C_CONNECTION on wakeup. */
+    g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 1;
+    /* CPU-local — never touches the USB peripheral. */
+    HAL_NVIC_DisableIRQ(USB1_OTG_HS_IRQn);
+
+    nchan = (uint8_t)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels;
+    flags = usb_osal_enter_critical_section();
+    for (i = 0; i < nchan; i++) {
+        struct dwc2_chan *ch = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[i];
+        struct usbh_urb *u = ch->urb;
+        if (u != NULL) {
+            u->errorcode = -USB_ERR_NOTCONN;
+            ch->urb = NULL;
+            u->hcpriv = NULL;
+            if (u->timeout) {
+                usb_osal_sem_give(ch->waitsem);
+            } else {
+                ch->inuse = false;
+            }
+        } else {
+            ch->inuse = false;
+        }
+        ch->hw_zombie = false;
+    }
+    usb_osal_leave_critical_section(flags);
+
+    bus->hcd.roothub.int_buffer[0] = (1 << 1);
+    usbh_hub_thread_wakeup(&bus->hcd.roothub);
+}
 
 #define DWC2_EP0_STATE_SETUP     0
 #define DWC2_EP0_STATE_INDATA    1
@@ -135,12 +194,14 @@ static inline void dwc2_set_mode(struct usbh_bus *bus, uint8_t mode)
         USB_OTG_GLB->GUSBCFG |= USB_OTG_GUSBCFG_FDMOD;
     }
 
-    while (1) {
+    /* Mode switch must not spin forever if PHY/clock is wedged. */
+    for (uint32_t i = 0; i < 100U; i++) {
         if ((USB_OTG_GLB->GINTSTS & 0x1U) == USB_OTG_MODE_HOST) {
-            break;
+            return;
         }
         usb_osal_msleep(10);
     }
+    USB_LOG_ERR("dwc2_set_mode: host mode timeout\r\n");
 }
 
 static inline int dwc2_flush_rxfifo(struct usbh_bus *bus)
@@ -193,6 +254,9 @@ static inline void dwc2_drivebus(struct usbh_bus *bus, uint8_t state)
 {
     __IO uint32_t hprt0 = 0U;
 
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
     hprt0 = USB_OTG_HPRT;
 
     hprt0 &= ~(USB_OTG_HPRT_PENA | USB_OTG_HPRT_PCDET |
@@ -210,6 +274,11 @@ static inline uint8_t usbh_get_port_speed(struct usbh_bus *bus, const uint8_t po
 {
     __IO uint32_t hprt0 = 0U;
     uint8_t speed;
+
+    (void)port;
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return USB_SPEED_UNKNOWN;
+    }
 
     hprt0 = USB_OTG_HPRT;
 
@@ -257,6 +326,13 @@ static inline void dwc2_chan_char_init(struct usbh_bus *bus,
         regval |= USB_OTG_HCCHAR_ODDFRM;
     }
 
+    g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num].ep_is_in =
+        ((ep_addr & 0x80U) == 0x80U) ? 1U : 0U;
+    g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num].ep_type = ep_type;
+    g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num].hcchar_shadow = regval;
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
     USB_OTG_HC((uint32_t)ch_num)->HCCHAR = regval;
 }
 
@@ -284,6 +360,15 @@ static inline void dwc2_chan_splt_init(struct usbh_bus *bus, uint8_t ch_num)
     }
 }
 
+/** Thread-context gate: software port_gone only (DISCINT handled in IRQ). */
+static int dwc2_preflight_hc(struct usbh_bus *bus)
+{
+    if (bus == NULL || g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return -1;
+    }
+    return 0;
+}
+
 static void dwc2_chan_init(struct usbh_bus *bus,
                            uint8_t ch_num,
                            uint8_t dev_addr,
@@ -293,54 +378,82 @@ static void dwc2_chan_init(struct usbh_bus *bus,
                            uint8_t ep_mult,
                            uint8_t speed)
 {
+    if (dwc2_preflight_hc(bus) < 0) {
+        return;
+    }
+
     USB_OTG_HC((uint32_t)ch_num)->HCINTMSK = 0U;
 
     /* Clear old interrupt conditions for this host channel. */
+    if (dwc2_preflight_hc(bus) < 0) {
+        return;
+    }
     USB_OTG_HC((uint32_t)ch_num)->HCINT = 0xFFFFFFFFU;
 
     /* Enable the top level host channel interrupt. */
+    if (dwc2_preflight_hc(bus) < 0) {
+        return;
+    }
     USB_OTG_HOST->HAINTMSK |= 1UL << (ch_num & 0xFU);
 
     dwc2_chan_char_init(bus, ch_num, dev_addr, ep_addr, ep_type, ep_mps, ep_mult, speed);
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
     dwc2_chan_splt_init(bus, ch_num);
 }
 
 static inline void dwc2_chan_transfer(struct usbh_bus *bus, uint8_t ch_num, uint8_t ep_addr, uint8_t *buf, uint32_t size, uint16_t num_packets, uint8_t pid)
 {
-    __IO uint32_t tmpreg;
-    uint8_t is_oddframe;
-    size_t flags;
+    struct dwc2_chan *chan;
+    uint32_t tmpreg;
 
-    /* Initialize the HCTSIZn register */
+    (void)ep_addr;
+    if (dwc2_preflight_hc(bus) < 0) {
+        return;
+    }
+
+    chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
+
+    /*
+     * Do NOT TX_DISABLE across HCCHAR. ThreadX critical sections mask ALL
+     * IRQs including DISCINT; mid-iperf jiggle then wedges on HCCHAR RMW
+     * with no ISR able to set port_gone (silent IWDG, empty LAST_DIE).
+     * Use hcchar_shadow write-only; bulk skips HFNUM entirely.
+     */
     USB_OTG_HC(ch_num)->HCTSIZ = (size & USB_OTG_HCTSIZ_XFRSIZ) |
                                  (((uint32_t)num_packets << 19) & USB_OTG_HCTSIZ_PKTCNT) |
                                  (((uint32_t)pid << 29) & USB_OTG_HCTSIZ_DPID);
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
 
-    /* xfer_buff MUST be 32-bits aligned */
     USB_OTG_HC(ch_num)->HCDMA = (uint32_t)buf;
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
 
-    flags = usb_osal_enter_critical_section();
-
-    /* Enable channel interrupts required for this transfer.
-     * NE301 local patch #10: also unmask XFRC. The core can raise XFRC and
-     * leave the channel ENABLED without ever halting it (observed on bulk
-     * AND iso IN when the completion straddles USB1 activity) — with only
-     * CHHM unmasked that state raises no interrupt at all and the URB
-     * parks forever (silent wedge). The in-handler early-completion branch
-     * finishes such transfers and halts the channel. */
+    /* NE301 patch #10: unmask XFRC (bulk/iso IN can finish without CHH). */
     USB_OTG_HC((uint32_t)ch_num)->HCINTMSK = USB_OTG_HCINTMSK_CHHM | USB_OTG_HCINTMSK_XFRCM;
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
 
-    is_oddframe = (((uint32_t)USB_OTG_HOST->HFNUM & 0x01U) != 0U) ? 0U : 1U;
-    USB_OTG_HC(ch_num)->HCCHAR &= ~USB_OTG_HCCHAR_ODDFRM;
-    USB_OTG_HC(ch_num)->HCCHAR |= (uint32_t)is_oddframe << 29;
-
-    /* Set host channel enable */
-    tmpreg = USB_OTG_HC(ch_num)->HCCHAR;
+    tmpreg = chan->hcchar_shadow;
+    if (chan->ep_type == USB_ENDPOINT_TYPE_INTERRUPT ||
+        chan->ep_type == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
+        uint8_t is_oddframe = (((uint32_t)USB_OTG_HOST->HFNUM & 0x01U) != 0U) ? 0U : 1U;
+        tmpreg &= ~USB_OTG_HCCHAR_ODDFRM;
+        tmpreg |= (uint32_t)is_oddframe << 29;
+    }
     tmpreg &= ~USB_OTG_HCCHAR_CHDIS;
     tmpreg |= USB_OTG_HCCHAR_CHENA;
-    USB_OTG_HC(ch_num)->HCCHAR = tmpreg;
+    chan->hcchar_shadow = tmpreg;
 
-    usb_osal_leave_critical_section(flags);
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
+    USB_OTG_HC(ch_num)->HCCHAR = tmpreg;
 }
 
 static inline void dwc2_chan_enable_csplit(struct usbh_bus *bus, uint8_t ch_num, bool enable)
@@ -352,36 +465,142 @@ static inline void dwc2_chan_enable_csplit(struct usbh_bus *bus, uint8_t ch_num,
     }
 }
 
-static void dwc2_halt(struct usbh_bus *bus, uint8_t ch_num)
+static void dwc2_chan_soft_disable(struct usbh_bus *bus, uint8_t ch_num)
 {
-    volatile uint32_t ChannelEna = (USB_OTG_HC(ch_num)->HCCHAR & USB_OTG_HCCHAR_CHENA) >> 31;
-    volatile uint32_t count = 0U;
-    volatile uint32_t value;
+    struct dwc2_chan *chan;
+    uint32_t value;
 
-    if (((USB_OTG_GLB->GAHBCFG & USB_OTG_GAHBCFG_DMAEN) == USB_OTG_GAHBCFG_DMAEN) &&
-        (ChannelEna == 0U)) {
+    if (!dwc2_host_channels_safe(bus)) {
         return;
     }
 
+    chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
     USB_OTG_HC(ch_num)->HCINTMSK = 0;
-
-    value = USB_OTG_HC(ch_num)->HCCHAR;
-    value |= USB_OTG_HCCHAR_CHDIS;
-    value |= USB_OTG_HCCHAR_CHENA;
+    /* Shadow write — never read HCCHAR (dying PHY AHB wedge). */
+    value = chan->hcchar_shadow | USB_OTG_HCCHAR_CHDIS | USB_OTG_HCCHAR_CHENA;
+    chan->hcchar_shadow = value;
     USB_OTG_HC(ch_num)->HCCHAR = value;
-    do {
-        if (++count > 200000U) {
-            break;
-        }
-    } while (USB_OTG_HC(ch_num)->HCCHAR & USB_OTG_HCCHAR_CHENA);
+}
 
-    USB_OTG_HC(ch_num)->HCINT = USB_OTG_HC(ch_num)->HCINT;
+static void dwc2_halt(struct usbh_bus *bus, uint8_t ch_num)
+{
+    struct dwc2_chan *chan;
+    uint32_t value;
+
+    if (!dwc2_host_channels_safe(bus)) {
+        return;
+    }
+
+    chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
+    USB_OTG_HC(ch_num)->HCINTMSK = 0;
+    value = chan->hcchar_shadow | USB_OTG_HCCHAR_CHDIS | USB_OTG_HCCHAR_CHENA;
+    chan->hcchar_shadow = value;
+    USB_OTG_HC(ch_num)->HCCHAR = value;
+}
+
+static int usbh_reset_port(struct usbh_bus *bus, const uint8_t port);
+
+/** Software-only reclaim: never touch HCCHAR (use after flaky enable). */
+void usbh_dwc2_reclaim_channels_soft(struct usbh_bus *bus)
+{
+    uint8_t nchan;
+    uint8_t i;
+
+    if (bus == NULL) {
+        return;
+    }
+    nchan = (uint8_t)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels;
+    for (i = 0; i < nchan; i++) {
+        struct dwc2_chan *ch = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[i];
+        struct usbh_urb *u;
+        size_t flags;
+
+        flags = usb_osal_enter_critical_section();
+        u = ch->urb;
+        if (u != NULL) {
+            u->errorcode = -USB_ERR_NOTCONN;
+            ch->urb = NULL;
+            u->hcpriv = NULL;
+            if (u->timeout) {
+                usb_osal_sem_give(ch->waitsem);
+            }
+        }
+        ch->inuse = false;
+        ch->hw_zombie = false;
+        usb_osal_leave_critical_section(flags);
+    }
+    /* Do NOT EnableIRQ while port_gone; IRQ returns via reset_port/usb_hc_init/PENA. */
+}
+
+void usbh_dwc2_force_port_gone(struct usbh_bus *bus)
+{
+    if (bus == NULL) {
+        return;
+    }
+    g_dwc2_hcd[bus->hcd.hcd_id].port_gone = true;
+    HAL_NVIC_DisableIRQ(USB1_OTG_HS_IRQn);
+}
+
+/** Soft-gone from submit/timeout: freeze + ask hub to release + recover. */
+void usbh_dwc2_force_port_gone_and_notify(struct usbh_bus *bus)
+{
+    if (bus == NULL) {
+        return;
+    }
+    usbh_dwc2_force_port_gone(bus);
+    /* Without this wake, child stays "connected", submits return NOTCONN,
+     * and en=0 blocks PCDET until full deinit (v118). */
+    g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 1;
+    bus->hcd.roothub.int_buffer[0] = (1 << 1);
+    usbh_hub_thread_wakeup(&bus->hcd.roothub);
+}
+
+/**
+ * Intentional HPRT probe — only safe from quiescent contexts (e.g. host
+ * re-init), never immediately after iperf jiggle disconnect.
+ */
+void usbh_dwc2_recover_after_gone(struct usbh_bus *bus)
+{
+    (void)bus;
+    /* Disabled: reset_port/HPRT right after soft-gone caused IWDG on v120. */
+}
+
+int usbh_dwc2_port_gone(struct usbh_bus *bus)
+{
+    if (bus == NULL) {
+        return 1;
+    }
+    return g_dwc2_hcd[bus->hcd.hcd_id].port_gone ? 1 : 0;
+}
+
+int usbh_dwc2_is_port_gone(uint8_t busid)
+{
+    if (busid >= CONFIG_USBHOST_MAX_BUS) {
+        return 0;
+    }
+    return g_dwc2_hcd[busid].port_gone ? 1 : 0;
 }
 
 static int usbh_reset_port(struct usbh_bus *bus, const uint8_t port)
 {
     __IO uint32_t hprt0 = 0U;
     volatile uint32_t timeout = 0;
+
+    (void)port;
+    /* Intentional probe after disconnect: arm IRQ and allow HPRT again.
+     * Drop zombies — port reset re-inits host channels in hardware. */
+    {
+        uint8_t zi;
+        uint8_t zn = (uint8_t)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels;
+        for (zi = 0; zi < zn; zi++) {
+            g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[zi].hw_zombie = false;
+            if (g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[zi].urb == NULL) {
+                g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[zi].inuse = false;
+            }
+        }
+    }
+    g_dwc2_hcd[bus->hcd.hcd_id].port_gone = false;
+    HAL_NVIC_EnableIRQ(USB1_OTG_HS_IRQn);
 
     hprt0 = USB_OTG_HPRT;
 
@@ -483,12 +702,15 @@ static int dwc2_chan_alloc(struct usbh_bus *bus)
 
     flags = usb_osal_enter_critical_section();
     for (chidx = 0; chidx < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; chidx++) {
-        if (!g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].inuse) {
-            g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].inuse = true;
+        struct dwc2_chan *ch = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx];
+        /* Zombies stay inuse — never hand out a still-CHENA channel. */
+        if (!ch->inuse && !ch->hw_zombie) {
+            ch->inuse = true;
+            ch->hw_zombie = false;
             usb_osal_leave_critical_section(flags);
 
-            g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].do_ssplit = 0;
-            g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].do_csplit = 0;
+            ch->do_ssplit = 0;
+            ch->do_csplit = 0;
             return chidx;
         }
     }
@@ -501,12 +723,45 @@ static void dwc2_chan_free(struct dwc2_chan *chan)
     size_t flags;
 
     flags = usb_osal_enter_critical_section();
+    if (chan->hw_zombie) {
+        /* HW may still be armed — keep inuse so alloc skips this index. */
+        if (chan->urb) {
+            chan->urb->hcpriv = NULL;
+            chan->urb = NULL;
+        }
+        usb_osal_leave_critical_section(flags);
+        return;
+    }
     if (chan->urb) {
         chan->urb->hcpriv = NULL;
         chan->urb = NULL;
     }
     chan->inuse = false;
     usb_osal_leave_critical_section(flags);
+}
+
+static void dwc2_chan_mark_zombie(struct dwc2_chan *chan)
+{
+    if (chan == NULL) {
+        return;
+    }
+    chan->hw_zombie = true;
+    chan->inuse = true;
+    chan->urb = NULL;
+}
+
+static uint8_t dwc2_count_zombies(struct usbh_bus *bus)
+{
+    uint8_t n = 0;
+    uint8_t i;
+    uint8_t nchan = (uint8_t)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels;
+
+    for (i = 0; i < nchan; i++) {
+        if (g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[i].hw_zombie) {
+            n++;
+        }
+    }
+    return n;
 }
 
 static uint16_t dwc2_calculate_packet_num(uint32_t input_size, uint8_t ep_addr, uint16_t ep_mps, uint32_t *output_size)
@@ -733,7 +988,15 @@ int usb_hc_init(struct usbh_bus *bus)
 
     for (uint8_t chidx = 0; chidx < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; chidx++) {
         g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem = usb_osal_sem_create(0);
-        USB_ASSERT(g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem != NULL);
+        if (g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem == NULL) {
+            USB_LOG_ERR("dwc2: chan %u waitsem create failed\r\n", chidx);
+            while (chidx > 0) {
+                chidx--;
+                usb_osal_sem_delete(g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem);
+                g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem = NULL;
+            }
+            return -USB_ERR_NOMEM;
+        }
     }
 
     USB_LOG_INFO("dwc2 has %d channels and dfifo depth(32-bit words) is %d\r\n",
@@ -833,29 +1096,38 @@ int usb_hc_init(struct usbh_bus *bus)
 
 int usb_hc_deinit(struct usbh_bus *bus)
 {
-    USB_OTG_GLB->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
+    uint8_t nchan = (uint8_t)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels;
+    uint8_t gone = g_dwc2_hcd[bus->hcd.hcd_id].port_gone ? 1U : 0U;
 
-    dwc2_flush_txfifo(bus, 0x10U);
-    dwc2_flush_rxfifo(bus);
+    HAL_NVIC_DisableIRQ(USB1_OTG_HS_IRQn);
 
-    /* Flush out any leftover queued requests. */
-    for (uint8_t chidx = 0; chidx < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; chidx++) {
-        dwc2_halt(bus, chidx);
+    if (!gone) {
+        USB_OTG_GLB->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
+        dwc2_flush_txfifo(bus, 0x10U);
+        dwc2_flush_rxfifo(bus);
+        for (uint8_t chidx = 0; chidx < nchan; chidx++) {
+            dwc2_halt(bus, chidx);
+        }
+        USB_OTG_GLB->GINTMSK = 0U;
+        USB_OTG_HOST->HAINT = 0xFFFFFFFFU;
+        USB_OTG_GLB->GINTSTS = 0xFFFFFFFFU;
+        dwc2_drivebus(bus, 0);
+        usb_osal_msleep(200);
     }
 
-    /* Disable all interrupts. */
-    USB_OTG_GLB->GINTMSK = 0U;
-
-    /* Clear any pending Host interrupts */
-    USB_OTG_HOST->HAINT = 0xFFFFFFFFU;
-    USB_OTG_GLB->GINTSTS = 0xFFFFFFFFU;
-
-    dwc2_drivebus(bus, 0);
-    usb_osal_msleep(200);
-
-    for (uint8_t chidx = 0; chidx < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; chidx++) {
-        usb_osal_sem_delete(g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem);
+    for (uint8_t chidx = 0; chidx < nchan; chidx++) {
+        if (g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem != NULL) {
+            usb_osal_sem_delete(g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem);
+            g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem = NULL;
+        }
     }
+
+    /* Drop soft-gone so wdg dump / next init do not see a stale freeze. */
+    g_dwc2_hcd[bus->hcd.hcd_id].port_gone = false;
+    g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 0;
+    g_dwc2_hcd[bus->hcd.hcd_id].port_pec = 0;
+    g_dwc2_hcd[bus->hcd.hcd_id].port_occ = 0;
+    NVIC_ClearPendingIRQ(USB1_OTG_HS_IRQn);
 
     usb_hc_low_level_deinit(bus);
     return 0;
@@ -914,7 +1186,9 @@ int usbh_roothub_control(struct usbh_bus *bus, struct usb_setup_packet *setup, u
 
                 switch (setup->wValue) {
                     case HUB_PORT_FEATURE_ENABLE:
-                        USB_OTG_HPRT &= ~USB_OTG_HPRT_PENA;
+                        if (!g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+                            USB_OTG_HPRT &= ~USB_OTG_HPRT_PENA;
+                        }
                         break;
                     case HUB_PORT_FEATURE_SUSPEND:
                     case HUB_PORT_FEATURE_C_SUSPEND:
@@ -959,7 +1233,6 @@ int usbh_roothub_control(struct usbh_bus *bus, struct usb_setup_packet *setup, u
                 if (!port || port > nports) {
                     return -USB_ERR_INVAL;
                 }
-                hprt0 = USB_OTG_HPRT;
 
                 status = 0;
                 if (g_dwc2_hcd[bus->hcd.hcd_id].port_csc) {
@@ -971,6 +1244,15 @@ int usbh_roothub_control(struct usbh_bus *bus, struct usb_setup_packet *setup, u
                 if (g_dwc2_hcd[bus->hcd.hcd_id].port_occ) {
                     status |= (1 << HUB_PORT_FEATURE_C_OVER_CURREN);
                 }
+
+                /* While gone: software-only — HPRT load can AHB-wedge. */
+                if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+                    status |= (1 << HUB_PORT_FEATURE_POWER);
+                    memcpy(buf, &status, 4);
+                    return 0;
+                }
+
+                hprt0 = USB_OTG_HPRT;
 
                 if (hprt0 & USB_OTG_HPRT_PCSTS) {
                     status |= (1 << HUB_PORT_FEATURE_CONNECTION);
@@ -1025,12 +1307,21 @@ int usbh_submit_urb(struct usbh_urb *urb)
 #endif
     bus = urb->hport->bus;
 
-    if (!(USB_OTG_HPRT & USB_OTG_HPRT_PCSTS) || !urb->hport->connected) {
+    /* Never read HPRT here — mid-iperf jiggle wedges AHB on that load
+     * before DISCINT can set port_gone (silent IWDG, no LAST_DIE crumb). */
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone || !urb->hport->connected) {
         return -USB_ERR_NOTCONN;
     }
 
+    /* BUSY means "URB still armed on a channel". After DISCINT/kill the
+     * waiter may have run (or been skipped) while errorcode stayed BUSY and
+     * hcpriv was cleared — treating that as a hard BUSY made un_tx spin
+     * forever (prio == hub) until IWDG. Clear the stale flag and continue. */
     if (urb->errorcode == -USB_ERR_BUSY) {
-        return -USB_ERR_BUSY;
+        if (urb->hcpriv != NULL) {
+            return -USB_ERR_BUSY;
+        }
+        urb->errorcode = 0;
     }
 
     if (urb->ep->bEndpointAddress & 0x80) {
@@ -1075,8 +1366,11 @@ int usbh_submit_urb(struct usbh_urb *urb)
     chan->urb = urb;
     chan->do_ssplit = 0;
 
+    /* Do not read HPRT for split detect — use software topology only. */
     if (urb->hport->speed != USB_SPEED_HIGH &&
-        usbh_get_port_speed(bus, 0) == USB_SPEED_HIGH) {
+        urb->hport->parent != NULL &&
+        urb->hport->parent->is_roothub) {
+        /* FS/LS behind root: treat root as HS (NE301 host is HS-only). */
         chan->do_ssplit = 1;
         chan->do_csplit = 0;
         chan->hub_port = urb->hport->port;
@@ -1129,33 +1423,81 @@ int usbh_submit_urb(struct usbh_urb *urb)
     }
 
     if (urb->timeout > 0) {
-        /* wait until timeout or sem give */
         ret = usb_osal_sem_take(chan->waitsem, urb->timeout);
         if (ret < 0) {
             goto errout_timeout;
         }
         urb->timeout = 0;
         ret = urb->errorcode;
-        /* we can free chan when waitsem is done (the IRQ handler already
-         * detached the URB, see dwc2_urb_waitup) */
         dwc2_chan_free(chan);
+        if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+            ret = -USB_ERR_NOTCONN;
+        }
     }
     return ret;
 errout_timeout:
-    /* NE301 local patch #11: decide under a closed interrupt window so the
-     * IRQ handler cannot complete the URB between our test and the release.
-     * hcpriv still set: in flight -> halt and release. hcpriv cleared: the
-     * IRQ completed it since the timeout (timeout was still set, so it took
-     * the sem_give path and left the channel to us) -> release only. Going
-     * through usbh_kill_urb() would leak the channel in the second case. */
+    /*
+     * Two cases:
+     * 1) Healthy idle timeout (Quectel AT bulkin polls every 200ms with no
+     *    data) — MUST CHDIS+free. v107 marked these zombie → burned all 16
+     *    channels in ~3s at init → quiesce → IWDG (LAST_DIE=117).
+     * 2) Dying PHY / disconnect — never HCCHAR; mark zombie.
+     */
+    bool in_flight;
     flags = usb_osal_enter_critical_section();
     urb->timeout = 0;
-    if (urb->hcpriv != NULL) {
-        dwc2_halt(bus, chan->chidx);
-        urb->errorcode = -USB_ERR_SHUTDOWN;
+    in_flight = (urb->hcpriv != NULL);
+    if (in_flight) {
+        urb->hcpriv = NULL;
+        chan->urb = NULL;
     }
-    dwc2_chan_free(chan);
     usb_osal_leave_critical_section(flags);
+
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone || !urb->hport->connected ||
+        dwc2_preflight_hc(bus) < 0) {
+        flags = usb_osal_enter_critical_section();
+        urb->errorcode = -USB_ERR_SHUTDOWN;
+        dwc2_chan_mark_zombie(chan);
+        usb_osal_leave_critical_section(flags);
+        if (!urb->hport->connected) {
+            usbh_dwc2_force_port_gone_and_notify(bus);
+        }
+    } else {
+        /* Healthy idle timeout: halt the active channel using write-only
+         * hcchar_shadow (never reads HCCHAR) and wait briefly for DWC2 to
+         * drop CHENA before returning the channel to the pool; otherwise the
+         * next URB allocated to this index reprograms a still-enabled channel
+         * and stalls indefinitely. */
+        if (in_flight) {
+            USB_OTG_HC(chan->chidx)->HCINTMSK = 0U;
+            USB_OTG_HC(chan->chidx)->HCINT = 0xFFFFFFFFU;
+            dwc2_halt(bus, chan->chidx);
+            usb_osal_msleep(2);
+            if (!g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+                USB_OTG_HC(chan->chidx)->HCINT = 0xFFFFFFFFU;
+            }
+        }
+        flags = usb_osal_enter_critical_section();
+        if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+            urb->errorcode = -USB_ERR_SHUTDOWN;
+            dwc2_chan_mark_zombie(chan);
+        } else {
+            urb->errorcode = -USB_ERR_TIMEOUT;
+            chan->hw_zombie = false;
+            chan->urb = NULL;
+            chan->inuse = false;
+        }
+        usb_osal_leave_critical_section(flags);
+    }
+
+    {
+        uint8_t nchan = (uint8_t)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels;
+        uint8_t nz = dwc2_count_zombies(bus);
+        if (nz >= nchan && !g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+            dwc2_bus_quiesce_no_mmio(bus);
+        }
+    }
+
     if (urb->complete) {
         urb->complete(urb->arg, urb->errorcode);
     }
@@ -1167,8 +1509,13 @@ int usbh_kill_urb(struct usbh_urb *urb)
     struct dwc2_chan *chan;
     struct usbh_bus *bus;
     size_t flags;
+    uint8_t chidx;
+    uint8_t wake_waiter;
+    void (*complete)(void *arg, int nbytes);
+    void *complete_arg;
+    int complete_code;
 
-    if (!urb || !urb->hcpriv || !urb->hport->bus) {
+    if (!urb || !urb->hport || !urb->hport->bus) {
         return -USB_ERR_INVAL;
     }
 
@@ -1177,22 +1524,43 @@ int usbh_kill_urb(struct usbh_urb *urb)
     flags = usb_osal_enter_critical_section();
 
     chan = (struct dwc2_chan *)urb->hcpriv;
+    if (chan == NULL) {
+        /* Already detached (DISCINT): do not leave a sticky BUSY that makes
+         * the next submit return -6 forever. */
+        if (urb->errorcode == -USB_ERR_BUSY) {
+            urb->errorcode = -USB_ERR_SHUTDOWN;
+        }
+        usb_osal_leave_critical_section(flags);
+        return -USB_ERR_INVAL;
+    }
 
-    dwc2_halt(bus, chan->chidx);
-
+    chidx = chan->chidx;
+    (void)chidx;
     urb->errorcode = -USB_ERR_SHUTDOWN;
+    complete = urb->complete;
+    complete_arg = urb->arg;
+    complete_code = urb->errorcode;
+    wake_waiter = (urb->timeout != 0) ? 1U : 0U;
 
-    if (urb->timeout) {
-        usb_osal_sem_give(chan->waitsem);
-    } else {
-        dwc2_chan_free(chan);
-    }
-
-    if (urb->complete) {
-        urb->complete(urb->arg, urb->errorcode);
-    }
+    /* Detach BEFORE halt so a late CHH IRQ cannot double-complete / double
+     * sem_give while we still hold the critical section. */
+    chan->urb = NULL;
+    urb->hcpriv = NULL;
 
     usb_osal_leave_critical_section(flags);
+
+    /* NEVER dwc2_halt() on kill — HCCHAR on a disconnecting modem wedges AHB.
+     * Mark zombie; submitter's chan_free (or soft reclaim) will not reuse. */
+    flags = usb_osal_enter_critical_section();
+    dwc2_chan_mark_zombie(chan);
+    if (wake_waiter) {
+        usb_osal_sem_give(chan->waitsem);
+    }
+    usb_osal_leave_critical_section(flags);
+
+    if (complete) {
+        complete(complete_arg, complete_code);
+    }
 
     return 0;
 }
@@ -1235,27 +1603,34 @@ static void dwc2_inchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
     struct dwc2_chan *chan;
     struct usbh_urb *urb;
 
-    chan_intstatus = USB_OTG_HC(ch_num)->HCINT;
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
 
     chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
     urb = chan->urb;
-    //printf("s1:%08x\r\n", chan_intstatus);
 
+    /* Detached/zombie channel: NEVER touch HCINT (disconnect AHB wedge). */
     if (urb == NULL) {
-        /* spurious channel interrupt after an early ISO completion freed
-         * the channel (the late CHH of patch #10's halt lands here) */
-        USB_OTG_HC(ch_num)->HCINT = chan_intstatus;
+        return;
+    }
+
+    chan_intstatus = USB_OTG_HC(ch_num)->HCINT;
+
+    /* Bus errors during disconnect/glitch: stop all further USB MMIO. */
+    if (chan_intstatus & (USB_OTG_HCINT_TXERR | USB_OTG_HCINT_BBERR |
+                          USB_OTG_HCINT_FRMOR | USB_OTG_HCINT_DTERR)) {
+        dwc2_bus_quiesce_no_mmio(bus);
         return;
     }
 
     /* NE301 local patch #10: transfer completed (XFRC) while the channel
      * is still ENABLED and will NOT raise CHH (seen on bulk and iso IN).
-     * Complete the URB now and halt the channel; the late CHH lands on a
-     * freed channel and is dropped by the urb==NULL guard above. */
+     * Use ep_is_in + urb attrs — never HCCHAR (jiggle mid-XFRC AHB hang). */
     if ((chan_intstatus & USB_OTG_HCINT_XFRC) &&
         !(chan_intstatus & USB_OTG_HCINT_CHH) &&
-        (USB_OTG_HC(ch_num)->HCCHAR & USB_OTG_HCCHAR_EPDIR) &&
-        ((USB_OTG_HC(ch_num)->HCCHAR & USB_OTG_HCCHAR_EPTYP) >> USB_OTG_HCCHAR_EPTYP_Pos) != 0x0U) { /* not ep0: control has its own multi-phase state machine */
+        chan->ep_is_in &&
+        USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) != USB_ENDPOINT_TYPE_CONTROL) {
         uint32_t count = chan->xferlen - (USB_OTG_HC(ch_num)->HCTSIZ & USB_OTG_HCTSIZ_XFRSIZ);
         uint8_t data_toggle = ((USB_OTG_HC(ch_num)->HCTSIZ & USB_OTG_HCTSIZ_DPID) >> USB_OTG_HCTSIZ_DPID_Pos);
 
@@ -1280,8 +1655,9 @@ static void dwc2_inchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
         USB_OTG_HC(ch_num)->HCINTMSK = 0U;
         USB_OTG_HC(ch_num)->HCINT = chan_intstatus;
 
-        dwc2_halt(bus, ch_num);   /* park the channel before freeing it */
-        dwc2_urb_waitup(urb);     /* callback re-arms on a clean channel */
+        /* Do NOT dwc2_halt() from ISR — HCCHAR RMW during disconnect
+         * silent-hangs the AHB. Mask+ack+waitup; submitter/reclaim frees. */
+        dwc2_urb_waitup(urb);
         return;
     }
 
@@ -1426,18 +1802,23 @@ static void dwc2_outchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
     struct dwc2_chan *chan;
     struct usbh_urb *urb;
 
-    chan_intstatus = USB_OTG_HC(ch_num)->HCINT;
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
 
     chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
     urb = chan->urb;
-    //printf("s2:%08x\r\n", chan_intstatus);
 
-    /* NE301 local patch #11: same guard as the IN handler. A sync URB is
-     * detached by its completion and released by its submitter afterwards;
-     * a late interrupt (the OUT completion of a control transfer is followed
-     * by its status stage on the same channel) must not touch it again. */
+    /* Detached/zombie: NEVER touch HCINT (same as IN). */
     if (urb == NULL) {
-        USB_OTG_HC(ch_num)->HCINT = chan_intstatus;
+        return;
+    }
+
+    chan_intstatus = USB_OTG_HC(ch_num)->HCINT;
+
+    if (chan_intstatus & (USB_OTG_HCINT_TXERR | USB_OTG_HCINT_BBERR |
+                          USB_OTG_HCINT_FRMOR | USB_OTG_HCINT_DTERR)) {
+        dwc2_bus_quiesce_no_mmio(bus);
         return;
     }
 
@@ -1598,6 +1979,11 @@ static void dwc2_port_irq_handler(struct usbh_bus *bus)
 {
     __IO uint32_t hprt0, hprt0_dup, regval;
 
+    /* Caller must ensure !port_gone — HPRT load wedges a dying PHY. */
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
+    }
+
     /* Handle Host Port Interrupts */
     hprt0 = USB_OTG_HPRT;
     hprt0_dup = USB_OTG_HPRT;
@@ -1608,8 +1994,12 @@ static void dwc2_port_irq_handler(struct usbh_bus *bus)
     /* Check whether Port Connect detected */
     if ((hprt0 & USB_OTG_HPRT_PCDET) == USB_OTG_HPRT_PCDET) {
         if ((hprt0 & USB_OTG_HPRT_PCSTS) == USB_OTG_HPRT_PCSTS) {
+            /* Do NOT clear port_gone here; channel MMIO is only safe after PENA. */
             bus->hcd.roothub.int_buffer[0] = (1 << 1);
             usbh_hub_thread_wakeup(&bus->hcd.roothub);
+        } else {
+            /* Connect-change with PCSTS clear — freeze, no more channel MMIO. */
+            dwc2_bus_quiesce_no_mmio(bus);
         }
         hprt0_dup |= USB_OTG_HPRT_PCDET;
         g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 1;
@@ -1621,6 +2011,9 @@ static void dwc2_port_irq_handler(struct usbh_bus *bus)
         g_dwc2_hcd[bus->hcd.hcd_id].port_pec = 1;
 
         if ((hprt0 & USB_OTG_HPRT_PENA) == USB_OTG_HPRT_PENA) {
+            /* Port truly enabled — HCCHAR access is safe again. */
+            g_dwc2_hcd[bus->hcd.hcd_id].port_gone = false;
+            HAL_NVIC_EnableIRQ(USB1_OTG_HS_IRQn);
             regval = USB_OTG_HOST->HFIR;
             regval &= ~USB_OTG_HFIR_FRIVL;
             regval |= dwc2_calc_frame_interval(bus) & USB_OTG_HFIR_FRIVL;
@@ -1644,6 +2037,11 @@ static void dwc2_port_irq_handler(struct usbh_bus *bus)
                 }
             }
         } else {
+            /* Enable lost — freeze; do not write HPRT on a dead PHY. */
+            dwc2_bus_quiesce_no_mmio(bus);
+            bus->hcd.roothub.int_buffer[0] = (1 << 1);
+            usbh_hub_thread_wakeup(&bus->hcd.roothub);
+            return;
         }
     }
 
@@ -1651,6 +2049,10 @@ static void dwc2_port_irq_handler(struct usbh_bus *bus)
     if ((hprt0 & USB_OTG_HPRT_POCCHNG) == USB_OTG_HPRT_POCCHNG) {
         hprt0_dup |= USB_OTG_HPRT_POCCHNG;
         g_dwc2_hcd[bus->hcd.hcd_id].port_occ = 1;
+    }
+
+    if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        return;
     }
     /* Clear Port Interrupts */
     USB_OTG_HPRT = hprt0_dup;
@@ -1660,36 +2062,81 @@ void USBH_IRQHandler(uint8_t busid)
 {
     uint32_t gint_status, chan_int;
     struct usbh_bus *bus;
+    uint8_t disc;
 
     bus = &g_usbhost_bus[busid];
-    gint_status = dwc2_get_glb_intstatus(bus);
-    if ((USB_OTG_GLB->GINTSTS & 0x1U) == USB_OTG_MODE_HOST) {
-        /* Avoid spurious interrupt */
-        if (gint_status == 0) {
-            return;
-        }
+    /* Raw DISCINT first — do not depend on GINTMSK filtering. */
+    if ((USB_OTG_GLB->GINTSTS & USB_OTG_GINTSTS_DISCINT) != 0U) {
+        USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_DISCINT;
+        /* quiesce already sets port_csc before waking the hub. */
+        dwc2_bus_quiesce_no_mmio(bus);
+        return;
+    }
 
-        if (gint_status & USB_OTG_GINTSTS_HPRTINT) {
-            dwc2_port_irq_handler(bus);
-        }
-        if (gint_status & USB_OTG_GINTSTS_DISCINT) {
+    gint_status = dwc2_get_glb_intstatus(bus);
+    if ((USB_OTG_GLB->GINTSTS & 0x1U) != USB_OTG_MODE_HOST) {
+        return;
+    }
+    if (gint_status == 0) {
+        return;
+    }
+
+    disc = (gint_status & USB_OTG_GINTSTS_DISCINT) ? 1U : 0U;
+
+    /* DISCINT: freeze immediately — no HPRT/HC MMIO on a dying PHY. */
+    if (disc) {
+        USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_DISCINT;
+        dwc2_bus_quiesce_no_mmio(bus);
+        g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 1;
+        return;
+    }
+
+    /* While gone: NEVER read/write HPRT (AHB wedge). Soft-wake hub only.
+     * PENA recovery happens on the next intentional reset_port (clears gone
+     * then enables NVIC) — not by probing HPRT in this ISR. */
+    if (gint_status & USB_OTG_GINTSTS_HPRTINT) {
+        if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
             g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 1;
             bus->hcd.roothub.int_buffer[0] = (1 << 1);
             usbh_hub_thread_wakeup(&bus->hcd.roothub);
-
-            USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_DISCINT;
+            return;
         }
+        dwc2_port_irq_handler(bus);
+        if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+            return;
+        }
+    } else if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+        /* Must W1C HCINT or NVIC re-entry storms after any EnableIRQ. */
         if (gint_status & USB_OTG_GINTSTS_HCINT) {
-            chan_int = (USB_OTG_HOST->HAINT & USB_OTG_HOST->HAINTMSK) & 0xFFFFU;
-            for (uint8_t i = 0U; i < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; i++) {
-                if ((chan_int & (1UL << (i & 0xFU))) != 0U) {
-                    if ((USB_OTG_HC(i)->HCCHAR & USB_OTG_HCCHAR_EPDIR) == USB_OTG_HCCHAR_EPDIR) {
-                        dwc2_inchan_irq_handler(bus, i);
-                    } else {
-                        dwc2_outchan_irq_handler(bus, i);
-                    }
-                }
+            USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_HCINT;
+        }
+        return;
+    }
+
+    if (gint_status & USB_OTG_GINTSTS_HCINT) {
+        /* DISCINT may race in between the top check and HAINT — freeze. */
+        if ((USB_OTG_GLB->GINTSTS & USB_OTG_GINTSTS_DISCINT) != 0U) {
+            USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_DISCINT;
+            dwc2_bus_quiesce_no_mmio(bus);
+            g_dwc2_hcd[bus->hcd.hcd_id].port_csc = 1;
+            return;
+        }
+        chan_int = (USB_OTG_HOST->HAINT & USB_OTG_HOST->HAINTMSK) & 0xFFFFU;
+        for (uint8_t i = 0U; i < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; i++) {
+            if ((chan_int & (1UL << (i & 0xFU))) == 0U) {
+                continue;
             }
+            if (g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
+                break;
+            }
+            /* Use EPDIR shadow — never read HCCHAR in IRQ dispatch. */
+            if (g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[i].ep_is_in) {
+                dwc2_inchan_irq_handler(bus, i);
+            } else {
+                dwc2_outchan_irq_handler(bus, i);
+            }
+        }
+        if (!g_dwc2_hcd[bus->hcd.hcd_id].port_gone) {
             USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_HCINT;
         }
     }

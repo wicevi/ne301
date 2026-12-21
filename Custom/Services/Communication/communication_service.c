@@ -14,6 +14,7 @@
 #include "sl_net_netif.h"
 #include "buffer_mgr.h"
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include "cmsis_os2.h"
 #include "common_utils.h"
@@ -22,9 +23,10 @@
 #include "device_service.h"
 #include "u0_module.h"
 #include "json_config_mgr.h"
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
 #include "ms_modem.h"
 #include "ms_modem_at.h"
+#include "pwr.h"
 #endif
 
 
@@ -144,7 +146,8 @@ static const communication_service_config_t default_config = {
     .auto_start_wifi_ap = AICAM_TRUE,
     .auto_start_wifi_sta = AICAM_TRUE,
     .auto_start_halow = AICAM_TRUE,
-    .auto_start_cellular = AICAM_TRUE,
+    /* Adaptive cellular boot/reconnect: probes USB1 (NCM/RNDIS) first, then UART7 (4g). */
+    .auto_start_cellular = NETIF_CELLULAR_IS_ENABLE ? AICAM_TRUE : AICAM_FALSE,
     .auto_start_poe = AICAM_TRUE,
     .enable_network_scan = AICAM_TRUE,
     .enable_auto_reconnect = AICAM_TRUE,
@@ -193,8 +196,10 @@ static void on_halow_ready(const char *if_name, aicam_result_t result);
 static aicam_bool_t halow_scan_contains_ssid(const char *ssid, uint32_t scan_timeout_ms);
 static aicam_result_t apply_halow_config_from_json(void);
 #endif
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
 static void on_cellular_ready(const char *if_name, aicam_result_t result);
+static void comm_sync_cellular_settings_from_netif(const cellular_config_t *cfg, aicam_bool_t force);
+static void comm_refresh_cellular_availability(void);
 #endif
 #if NETIF_ETH_WAN_IS_ENABLE
 static void on_poe_ready(const char *if_name, aicam_result_t result);
@@ -218,7 +223,7 @@ static void startup_timeout_callback(void *argument);
 
 /**
  * @brief Validate NVS preferred_comm_type as communication_type_t (communication_service.h).
- *        Not gated on NETIF_4G_CAT1_IS_ENABLE: communication_service_init() loads the
+ *        Not gated on NETIF_CELLULAR_IS_ENABLE: communication_service_init() loads the
  *        preferred type from NVS regardless of which physical interfaces are enabled.
  */
 static communication_type_t comm_nvs_to_comm_type(uint32_t raw)
@@ -258,7 +263,7 @@ static aicam_result_t comm_start_halow_init_fallback(const char *reason)
 }
 #endif
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
 static void comm_reload_preferred_type_from_nvs(void)
 {
     network_service_config_t net_cfg;
@@ -954,20 +959,47 @@ static void comm_link_monitor_reset(void)
 #if NETIF_ETH_WAN_IS_ENABLE
     s_link_monitors[i++].if_name = NETIF_NAME_ETH_WAN;
 #endif
-#if NETIF_4G_CAT1_IS_ENABLE
-    s_link_monitors[i++].if_name = NETIF_NAME_4G_CAT1;
+#if NETIF_CELLULAR_IS_ENABLE
+    s_link_monitors[i++].if_name = NETIF_NAME_CELLULAR;
 #endif
-#if NETIF_USB_RNDIS_IS_ENABLE
-    s_link_monitors[i++].if_name = NETIF_NAME_USB_RNDIS;
+}
+
+static const char *comm_normalize_monitor_if_name(const char *if_name)
+{
+    if (if_name == NULL) return NULL;
+#if NETIF_CELLULAR_IS_ENABLE
+    if (strcmp(if_name, NETIF_NAME_CELLULAR) == 0 ||
+        strcmp(if_name, NETIF_NAME_4G_CAT1) == 0 ||
+        strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0 ||
+        strcmp(if_name, NETIF_NAME_USB_NCM) == 0) {
+        return NETIF_NAME_CELLULAR;
+    }
 #endif
+    return if_name;
+}
+
+static aicam_bool_t comm_is_usb_cellular_if_name(const char *if_name)
+{
+    if (if_name == NULL) return AICAM_FALSE;
+    if (strcmp(if_name, NETIF_NAME_USB_NCM) == 0 ||
+        strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0) {
+        return AICAM_TRUE;
+    }
+#if NETIF_CELLULAR_IS_ENABLE
+    if (strcmp(if_name, NETIF_NAME_CELLULAR) == 0 && nm_cellular_is_usb_active()) {
+        return AICAM_TRUE;
+    }
+#endif
+    return AICAM_FALSE;
 }
 
 static comm_link_monitor_t *comm_link_monitor_find(const char *if_name)
 {
-    if (if_name == NULL) return NULL;
+    const char *norm = comm_normalize_monitor_if_name(if_name);
+    if (norm == NULL) return NULL;
     for (int i = 0; i < MAX_NETWORK_INTERFACES; i++) {
         if (s_link_monitors[i].if_name != NULL &&
-            strcmp(s_link_monitors[i].if_name, if_name) == 0) {
+            strcmp(s_link_monitors[i].if_name, norm) == 0) {
             return &s_link_monitors[i];
         }
     }
@@ -1011,25 +1043,19 @@ static void comm_note_user_netif_op(const char *if_name)
         s_wifi_user_op_until_ms = osKernelGetTickCount() + hold_ms;
     }
     communication_service_lock();
-    for (int i = 0; i < MAX_NETWORK_INTERFACES; i++) {
-        if (s_link_monitors[i].if_name != NULL &&
-            strcmp(s_link_monitors[i].if_name, if_name) == 0) {
-            s_link_monitors[i].link_lost = AICAM_FALSE;
-            s_link_monitors[i].boot_retry = AICAM_FALSE;
-            break;
-        }
+    comm_link_monitor_t *m_op = comm_link_monitor_find(if_name);
+    if (m_op != NULL) {
+        m_op->link_lost = AICAM_FALSE;
+        m_op->boot_retry = AICAM_FALSE;
     }
     communication_service_unlock();
 }
 
 static aicam_bool_t comm_if_auto_reconnect_active_locked(const char *if_name)
 {
-    for (int i = 0; i < MAX_NETWORK_INTERFACES; i++) {
-        if (s_link_monitors[i].if_name != NULL &&
-            strcmp(s_link_monitors[i].if_name, if_name) == 0) {
-            return (s_link_monitors[i].link_lost || s_link_monitors[i].boot_retry)
-                       ? AICAM_TRUE : AICAM_FALSE;
-        }
+    comm_link_monitor_t *m = comm_link_monitor_find(if_name);
+    if (m != NULL) {
+        return (m->link_lost || m->boot_retry) ? AICAM_TRUE : AICAM_FALSE;
     }
     return AICAM_FALSE;
 }
@@ -1083,6 +1109,19 @@ static void comm_netif_event_cb(const char *if_name, netif_event_id_t event,
                 m->boot_retry = AICAM_FALSE;
                 break;
             case NETIF_EVT_LINK_DOWN:
+#if NETIF_CELLULAR_IS_ENABLE
+                if (strcmp(m->if_name, NETIF_NAME_CELLULAR) == 0) {
+                    /* Synchronously mark cellular status disconnected and clear
+                     * stale IP so status/detail queries and reconnect see the
+                     * drop immediately (USB host disconnect / PPP loss). */
+                    g_communication_service.cellular_info.network_status = COMM_STATUS_DISCONNECTED;
+                    g_communication_service.cellular_info.ipv4_address[0] = '\0';
+                    g_communication_service.cellular_info.ipv4_gateway[0] = '\0';
+                    g_communication_service.cellular_info.connection_duration_sec = 0;
+                    g_communication_service.type_info[COMM_TYPE_CELLULAR].status = COMM_STATUS_DISCONNECTED;
+                    g_communication_service.type_info[COMM_TYPE_CELLULAR].ip_addr[0] = '\0';
+                }
+#endif
                 if (!m->user_down) {
                     if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 && !m->link_lost) {
                         s_wifi_outage_start_ms = osKernelGetTickCount();
@@ -1093,8 +1132,18 @@ static void comm_netif_event_cb(const char *if_name, netif_event_id_t event,
                 }
                 break;
             case NETIF_EVT_LINK_UP:
-                /* Driver self-healed (firmware recovery, USB replug). */
-                m->link_lost = AICAM_FALSE;
+                if (comm_is_usb_cellular_if_name(if_name)) {
+                    /* USB cellular replugged: L1 USB link is back, but DHCP and
+                     * USB AT still require NETIF_CMD_UP via NetifReconnectTask.
+                     * Keep link_lost armed and wake reconnect immediately. */
+                    if (!m->user_down && (m->link_lost || m->boot_retry)) {
+                        m->next_retry_ms = 0;
+                        kick = AICAM_TRUE;
+                    }
+                } else {
+                    /* Driver self-healed (e.g. WiFi firmware recovery). */
+                    m->link_lost = AICAM_FALSE;
+                }
                 break;
             default:
                 break;  // AP station join/leave: informational only
@@ -1162,8 +1211,8 @@ static aicam_result_t comm_reconnect_one(const char *if_name)
         return communication_poe_connect();
     }
 #endif
-#if NETIF_4G_CAT1_IS_ENABLE
-    if (strcmp(if_name, NETIF_NAME_4G_CAT1) == 0) {
+#if NETIF_CELLULAR_IS_ENABLE
+    if (strcmp(if_name, NETIF_NAME_CELLULAR) == 0) {
         return communication_cellular_connect();
     }
 #endif
@@ -1171,13 +1220,6 @@ static aicam_result_t comm_reconnect_one(const char *if_name)
     if (strcmp(if_name, NETIF_NAME_WIFI_HALOW) == 0) {
         /* Idempotent: returns 0 when already up with link, re-joins otherwise. */
         return nm_ctrl_netif_up(NETIF_NAME_WIFI_HALOW);
-    }
-#endif
-#if NETIF_USB_RNDIS_IS_ENABLE
-    if (strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0) {
-        /* Idempotent: waits for the dongle's UP event inside the driver,
-         * fails fast while unplugged so we retry on the next interval. */
-        return nm_ctrl_netif_up(NETIF_NAME_USB_RNDIS);
     }
 #endif
     return AICAM_ERROR_NOT_SUPPORTED;
@@ -1613,6 +1655,14 @@ aicam_result_t communication_service_init(void *config)
     
     // Initialize context
     memset(&g_communication_service, 0, sizeof(communication_service_context_t));
+    g_communication_service.cellular_info.csq = 99;
+    g_communication_service.cellular_info.rssi = -113;
+    g_communication_service.cellular_info.arfcn = -1;
+    g_communication_service.cellular_info.pci = -1;
+    g_communication_service.cellular_info.rsrp = -32768;
+    g_communication_service.cellular_info.rsrq = -32768;
+    g_communication_service.cellular_info.sinr = -32768;
+    g_communication_service.cellular_info.at_requires_disconnect = AICAM_TRUE;
     
     // Set default configuration
     g_communication_service.config = default_config;
@@ -1756,22 +1806,21 @@ aicam_result_t communication_service_init(void *config)
     }
 #endif
     
-#if NETIF_4G_CAT1_IS_ENABLE
-    // Register Cellular/4G initialization configuration
+#if NETIF_CELLULAR_IS_ENABLE
+    /* Adaptive cellular ("cell"): prefers USB1 NCM/RNDIS, falls back to UART7 4G. */
     netif_init_config_t cellular_config = {
-        .if_name = NETIF_NAME_4G_CAT1,
+        .if_name = NETIF_NAME_CELLULAR,
         .state = NETIF_INIT_STATE_IDLE,
-        .priority = NETIF_INIT_PRIORITY_NORMAL,    // Normal priority
-        .auto_up = AICAM_FALSE,                    // Manual bring up (after config)
-        .async = AICAM_TRUE,                       // Asynchronous initialization
+        .priority = NETIF_INIT_PRIORITY_NORMAL,
+        .auto_up = AICAM_FALSE,
+        .async = AICAM_TRUE,
         .callback = on_cellular_ready
     };
     result = netif_init_manager_register(&cellular_config);
     if (result != AICAM_OK) {
         LOG_SVC_WARN("Failed to register Cellular init config: %d", result);
     } else {
-   
-        LOG_SVC_INFO("Cellular/4G module registered");
+        LOG_SVC_INFO("Adaptive Cellular (USB > UART) module registered");
     }
 #endif
 
@@ -1815,7 +1864,7 @@ static const char *netif_name_for_comm_type(communication_type_t type)
     switch (type) {
     case COMM_TYPE_WIFI:     return NETIF_NAME_WIFI_STA;
     case COMM_TYPE_HALOW:    return NETIF_NAME_WIFI_HALOW;
-    case COMM_TYPE_CELLULAR: return NETIF_NAME_4G_CAT1;
+    case COMM_TYPE_CELLULAR: return NETIF_NAME_CELLULAR;
     case COMM_TYPE_POE:      return NETIF_NAME_ETH_WAN;
     default:                 return NULL;
     }
@@ -1880,15 +1929,23 @@ aicam_result_t communication_service_start(void)
     g_communication_service.halow_init_started = AICAM_FALSE;
 #endif
     g_communication_service.cellular_ready = AICAM_FALSE;
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     g_communication_service.cellular_init_started = AICAM_FALSE;
 #endif
     g_communication_service.poe_ready = AICAM_FALSE;
     g_communication_service.startup_decision_made = AICAM_FALSE;
     g_communication_service.startup_begin_time = rtc_get_uptime_ms();
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     comm_reload_preferred_type_from_nvs();
+    /* Low-power capture wakes skip heavy AT info queries (IMEI/band/RF) during
+     * init/up so USB cellular connects as fast as possible before sleep. */
+    {
+        aicam_bool_t fast_wake =
+            (system_service_get_current_power_mode() == POWER_MODE_LOW_POWER) &&
+            system_service_requires_time_optimized_mode(system_service_get_wakeup_source_type());
+        nm_cellular_set_fast_boot(fast_wake ? 1U : 0U);
+    }
 #endif
 
     /* Wake-capture fast path: if a specific upload netif is required, restrict
@@ -1988,7 +2045,7 @@ aicam_result_t communication_service_start(void)
         // Note: try_connect_known_networks() will be called in on_wifi_sta_ready() callback
     }
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
 #if NETIF_WIFI_HALOW_IS_ENABLE
     aicam_bool_t cellular_first = comm_prefers_cellular_over_halow_init();
 #else
@@ -1999,12 +2056,12 @@ aicam_result_t communication_service_start(void)
     aicam_bool_t cellular_first = AICAM_FALSE;
 #endif
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     /* Only init 4G at boot when explicitly preferred; HaLow-first uses on_halow_ready fallback. */
     if (g_communication_service.config.auto_start_cellular && cellular_first) {
         LOG_SVC_INFO("Starting async Cellular/4G initialization (preferred)...");
         g_communication_service.cellular_init_started = AICAM_TRUE;
-        aicam_result_t cellular_result = netif_init_manager_init_async(NETIF_NAME_4G_CAT1);
+        aicam_result_t cellular_result = netif_init_manager_init_async(NETIF_NAME_CELLULAR);
         if (cellular_result != AICAM_OK) {
             LOG_SVC_WARN("Failed to start Cellular initialization: %d", cellular_result);
             g_communication_service.cellular_init_started = AICAM_FALSE;
@@ -2214,16 +2271,11 @@ aicam_bool_t communication_type_is_auto_reconnecting(communication_type_t type)
             return communication_if_is_auto_reconnecting(NETIF_NAME_WIFI_HALOW);
 #endif
         case COMM_TYPE_CELLULAR: {
-            aicam_bool_t active = AICAM_FALSE;
-#if NETIF_4G_CAT1_IS_ENABLE
-            active = communication_if_is_auto_reconnecting(NETIF_NAME_4G_CAT1);
+#if NETIF_CELLULAR_IS_ENABLE
+            return communication_if_is_auto_reconnecting(NETIF_NAME_CELLULAR);
+#else
+            return AICAM_FALSE;
 #endif
-#if NETIF_USB_RNDIS_IS_ENABLE
-            if (!active) {
-                active = communication_if_is_auto_reconnecting(NETIF_NAME_USB_RNDIS);
-            }
-#endif
-            return active;
         }
 #if NETIF_ETH_WAN_IS_ENABLE
         case COMM_TYPE_POE:
@@ -2273,11 +2325,8 @@ aicam_result_t communication_cancel_auto_reconnect(communication_type_t type)
             break;
 #endif
         case COMM_TYPE_CELLULAR:
-#if NETIF_4G_CAT1_IS_ENABLE
-            comm_note_user_netif_op(NETIF_NAME_4G_CAT1);
-#endif
-#if NETIF_USB_RNDIS_IS_ENABLE
-            comm_note_user_netif_op(NETIF_NAME_USB_RNDIS);
+#if NETIF_CELLULAR_IS_ENABLE
+            comm_note_user_netif_op(NETIF_NAME_CELLULAR);
 #endif
             break;
 #if NETIF_ETH_WAN_IS_ENABLE
@@ -2458,11 +2507,8 @@ aicam_result_t communication_start_interface(const char *if_name)
 #if NETIF_ETH_WAN_IS_ENABLE
          || strcmp(if_name, NETIF_NAME_ETH_WAN) == 0
 #endif
-#if NETIF_4G_CAT1_IS_ENABLE
-         || strcmp(if_name, NETIF_NAME_4G_CAT1) == 0
-#endif
-#if NETIF_USB_RNDIS_IS_ENABLE
-         || strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0
+#if NETIF_CELLULAR_IS_ENABLE
+         || strcmp(if_name, NETIF_NAME_CELLULAR) == 0
 #endif
          )) {
         comm_note_user_netif_op(if_name);
@@ -2848,7 +2894,7 @@ static void startup_timeout_callback(void *argument)
  */
 static communication_type_t get_highest_priority_available_type(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE && NETIF_WIFI_HALOW_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE && NETIF_WIFI_HALOW_IS_ENABLE
     if (comm_prefers_cellular_over_halow_init() &&
         g_communication_service.cellular_available) {
         return COMM_TYPE_CELLULAR;
@@ -2868,7 +2914,7 @@ static communication_type_t get_highest_priority_available_type(void)
     }
 #endif
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (g_communication_service.cellular_available) {
         return COMM_TYPE_CELLULAR;
     }
@@ -3011,7 +3057,7 @@ static void make_startup_connection_decision(void)
         }
         
         if (!hw_available) {
-#if NETIF_4G_CAT1_IS_ENABLE && NETIF_WIFI_HALOW_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE && NETIF_WIFI_HALOW_IS_ENABLE
             if (target_type == COMM_TYPE_CELLULAR &&
                 comm_prefers_cellular_over_halow_init()) {
                 LOG_SVC_WARN("Preferred Cellular hardware not available, trying HaLow fallback init");
@@ -3087,7 +3133,7 @@ static void make_startup_connection_decision(void)
                 break;
                 
             case COMM_TYPE_CELLULAR:
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
                 if (g_communication_service.cellular_initialized) {
                     connect_attempted = AICAM_TRUE;
                     connect_result = communication_cellular_connect();
@@ -3196,7 +3242,7 @@ static void check_all_ready_and_decide(void)
     aicam_bool_t waiting_for_halow = AICAM_FALSE;
 #endif
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     aicam_bool_t waiting_for_cellular = g_communication_service.config.auto_start_cellular &&
                                         g_communication_service.cellular_init_started &&
                                         !g_communication_service.cellular_ready;
@@ -3256,7 +3302,7 @@ static const char* get_interface_name_for_type(communication_type_t type)
         case COMM_TYPE_HALOW:
             return NETIF_NAME_WIFI_HALOW;
         case COMM_TYPE_CELLULAR:
-            return NETIF_NAME_4G_CAT1;
+            return NETIF_NAME_CELLULAR;
         case COMM_TYPE_POE:
             return NETIF_NAME_ETH_WAN;
         default:
@@ -3267,6 +3313,33 @@ static const char* get_interface_name_for_type(communication_type_t type)
 /**
  * @brief Update type information cache
  */
+#if NETIF_CELLULAR_IS_ENABLE
+static void comm_refresh_cellular_availability(void)
+{
+    if (!g_communication_service.startup_decision_made) {
+        return;
+    }
+    netif_state_t cell_hw_state = nm_get_netif_state(NETIF_NAME_CELLULAR);
+    if (cell_hw_state == NETIF_STATE_DEINIT) {
+        if (g_communication_service.cellular_available &&
+            !communication_if_is_auto_reconnecting(NETIF_NAME_CELLULAR)) {
+            g_communication_service.cellular_available = AICAM_FALSE;
+            g_communication_service.cellular_initialized = AICAM_FALSE;
+            LOG_SVC_WARN("Cellular hardware no longer available (netif DEINIT)");
+        }
+    } else if (!g_communication_service.cellular_available) {
+        g_communication_service.cellular_available = AICAM_TRUE;
+        g_communication_service.cellular_initialized = AICAM_TRUE;
+        netif_config_t live_cfg = {0};
+        if (nm_get_netif_cfg(NETIF_NAME_CELLULAR, &live_cfg) == AICAM_OK) {
+            comm_sync_cellular_settings_from_netif(&live_cfg.cellular_cfg, AICAM_FALSE);
+        }
+        LOG_SVC_INFO("Cellular hardware became available (netif %s)",
+                     nm_cellular_get_active_if() ? nm_cellular_get_active_if() : NETIF_NAME_CELLULAR);
+    }
+}
+#endif
+
 static void update_type_info_cache(void)
 {
     // WiFi type
@@ -3333,42 +3406,44 @@ static void update_type_info_cache(void)
     g_communication_service.type_info[COMM_TYPE_HALOW].status = COMM_STATUS_UNAVAILABLE;
 #endif
     
-#if NETIF_4G_CAT1_IS_ENABLE
-    // Cellular type - dynamically recheck hardware availability
-    if (g_communication_service.cellular_available && g_communication_service.startup_decision_made) {
-        netif_state_t cell_hw_state = nm_get_netif_state(NETIF_NAME_4G_CAT1);
-        if (cell_hw_state == NETIF_STATE_DEINIT) {
-            g_communication_service.cellular_available = AICAM_FALSE;
-            g_communication_service.cellular_initialized = AICAM_FALSE;
-            LOG_SVC_WARN("Cellular hardware no longer available (netif DEINIT)");
-        }
-    }
+#if NETIF_CELLULAR_IS_ENABLE
+    // Cellular type - dynamically recheck hardware availability (both loss and
+    // post-boot manual init). Do NOT clear while auto-reconnect is running.
+    comm_refresh_cellular_availability();
 
     g_communication_service.type_info[COMM_TYPE_CELLULAR].type = COMM_TYPE_CELLULAR;
     g_communication_service.type_info[COMM_TYPE_CELLULAR].priority = 2;  // Medium priority
     g_communication_service.type_info[COMM_TYPE_CELLULAR].available = g_communication_service.cellular_available;
-    strncpy(g_communication_service.type_info[COMM_TYPE_CELLULAR].interface_name,
-            NETIF_NAME_4G_CAT1, sizeof(g_communication_service.type_info[COMM_TYPE_CELLULAR].interface_name) - 1);
+    {
+        const char *active_cell_if = nm_cellular_get_active_if();
+        snprintf(g_communication_service.type_info[COMM_TYPE_CELLULAR].interface_name,
+                 sizeof(g_communication_service.type_info[COMM_TYPE_CELLULAR].interface_name),
+                 "%s", active_cell_if ? active_cell_if : NETIF_NAME_CELLULAR);
+    }
     
     if (g_communication_service.cellular_available) {
-        netif_state_t cellular_state = nm_get_netif_state(NETIF_NAME_4G_CAT1);
+        netif_state_t cellular_state = nm_get_netif_state(NETIF_NAME_CELLULAR);
         if (cellular_state == NETIF_STATE_UP) {
             g_communication_service.type_info[COMM_TYPE_CELLULAR].status = COMM_STATUS_CONNECTED;
             netif_info_t cellular_info;
-            if (nm_get_netif_info(NETIF_NAME_4G_CAT1, &cellular_info) == AICAM_OK) {
+            if (nm_get_netif_info(NETIF_NAME_CELLULAR, &cellular_info) == AICAM_OK) {
                 snprintf(g_communication_service.type_info[COMM_TYPE_CELLULAR].ip_addr,
                          sizeof(g_communication_service.type_info[COMM_TYPE_CELLULAR].ip_addr),
                          "%d.%d.%d.%d", cellular_info.ip_addr[0], cellular_info.ip_addr[1],
                          cellular_info.ip_addr[2], cellular_info.ip_addr[3]);
                 g_communication_service.type_info[COMM_TYPE_CELLULAR].signal_strength = cellular_info.rssi;
             }
-        } else if (cellular_state == NETIF_STATE_DOWN) {
+        } else if (cellular_state == NETIF_STATE_DOWN ||
+                   communication_if_is_auto_reconnecting(NETIF_NAME_CELLULAR)) {
             g_communication_service.type_info[COMM_TYPE_CELLULAR].status = COMM_STATUS_DISCONNECTED;
+            g_communication_service.type_info[COMM_TYPE_CELLULAR].ip_addr[0] = '\0';
         } else {
             g_communication_service.type_info[COMM_TYPE_CELLULAR].status = COMM_STATUS_UNAVAILABLE;
+            g_communication_service.type_info[COMM_TYPE_CELLULAR].ip_addr[0] = '\0';
         }
     } else {
         g_communication_service.type_info[COMM_TYPE_CELLULAR].status = COMM_STATUS_UNAVAILABLE;
+        g_communication_service.type_info[COMM_TYPE_CELLULAR].ip_addr[0] = '\0';
     }
 #else
     g_communication_service.type_info[COMM_TYPE_CELLULAR].type = COMM_TYPE_CELLULAR;
@@ -3529,7 +3604,7 @@ static communication_type_t get_highest_priority_connected_type(void)
     }
 #endif
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (g_communication_service.type_info[COMM_TYPE_CELLULAR].status == COMM_STATUS_CONNECTED) {
         return COMM_TYPE_CELLULAR;
     }
@@ -3740,11 +3815,8 @@ static void on_halow_ready(const char *if_name, aicam_result_t result)
         LOG_SVC_INFO("HaLow initialized and ready");
         g_communication_service.halow_initialized = AICAM_TRUE;
         g_communication_service.halow_available = AICAM_TRUE;
-        /* HaLow is exclusive with PoE (shared EXTI15) and 4G: treat them as unavailable. */
+        /* HaLow is exclusive with PoE (shared EXTI15) and Cellular (shared PWR_CAT1 rail). */
         g_communication_service.poe_available = AICAM_FALSE;
-#if NETIF_4G_CAT1_IS_ENABLE
-        g_communication_service.cellular_available = AICAM_FALSE;
-#endif
 
         if (!g_communication_service.switch_in_progress) {
             if (apply_halow_config_from_json() != AICAM_OK) {
@@ -3752,9 +3824,21 @@ static void on_halow_ready(const char *if_name, aicam_result_t result)
             }
         }
 
-#if NETIF_4G_CAT1_IS_ENABLE
-        /* HaLow succeeded - skip cellular init */
-        g_communication_service.cellular_ready = AICAM_TRUE;
+#if NETIF_CELLULAR_IS_ENABLE
+        if (strcmp(PWR_USB_CELLULAR_NAME, PWR_HALOW_NAME) == 0) {
+            g_communication_service.cellular_available = AICAM_FALSE;
+            g_communication_service.cellular_ready = AICAM_TRUE;
+        } else if (g_communication_service.config.auto_start_cellular &&
+                   !g_communication_service.cellular_init_started) {
+            g_communication_service.cellular_init_started = AICAM_TRUE;
+            LOG_SVC_INFO("HaLow ready: probing USB1 cellular (independent %s rail)...", PWR_USB_CELLULAR_NAME);
+            if (netif_init_manager_init_async(NETIF_NAME_CELLULAR) != AICAM_OK) {
+                g_communication_service.cellular_init_started = AICAM_FALSE;
+                g_communication_service.cellular_ready = AICAM_TRUE;
+            }
+        } else if (!g_communication_service.config.auto_start_cellular) {
+            g_communication_service.cellular_ready = AICAM_TRUE;
+        }
 #endif
 
         update_type_info_cache();
@@ -3768,14 +3852,14 @@ static void on_halow_ready(const char *if_name, aicam_result_t result)
         g_communication_service.stats.failed_connections++;
         g_communication_service.stats.last_error_code = result;
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
         /* HaLow-first mode: fall back to 4G when HaLow init fails */
         if (!comm_prefers_cellular_over_halow_init() &&
             g_communication_service.config.auto_start_cellular &&
             !g_communication_service.cellular_init_started) {
             g_communication_service.cellular_init_started = AICAM_TRUE;
             LOG_SVC_INFO("HaLow failed, starting deferred Cellular/4G initialization...");
-            aicam_result_t cell_result = netif_init_manager_init_async(NETIF_NAME_4G_CAT1);
+            aicam_result_t cell_result = netif_init_manager_init_async(NETIF_NAME_CELLULAR);
             if (cell_result != AICAM_OK) {
                 LOG_SVC_WARN("Failed to start deferred Cellular initialization: %d", cell_result);
                 g_communication_service.cellular_init_started = AICAM_FALSE;
@@ -3791,11 +3875,115 @@ static void on_halow_ready(const char *if_name, aicam_result_t result)
 }
 #endif /* NETIF_WIFI_HALOW_IS_ENABLE */
 
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
+static void comm_sync_cellular_settings_from_netif(const cellular_config_t *cfg, aicam_bool_t force)
+{
+    cellular_connection_settings_t *dst = &g_communication_service.cellular_settings;
+    if (cfg == NULL) return;
+
+    if (force || (dst->apn[0] == '\0' && cfg->apn[0] != '\0')) {
+        snprintf(dst->apn, sizeof(dst->apn), "%s", cfg->apn);
+    }
+    if (force || (dst->username[0] == '\0' && cfg->user[0] != '\0')) {
+        snprintf(dst->username, sizeof(dst->username), "%s", cfg->user);
+    }
+    if (force || (dst->password[0] == '\0' && cfg->passwd[0] != '\0')) {
+        snprintf(dst->password, sizeof(dst->password), "%s", cfg->passwd);
+    }
+    if (force || dst->authentication == CELLULAR_AUTH_NONE) {
+        dst->authentication = (cellular_auth_type_t)cfg->authentication;
+    }
+    if (force || !dst->enable_roaming) {
+        dst->enable_roaming = cfg->is_enable_roam ? AICAM_TRUE : AICAM_FALSE;
+    }
+    if (force || dst->operator == 0) {
+        dst->operator = cfg->isp_selected;
+    }
+    if (force || (dst->plmn[0] == '\0' && cfg->plmn[0] != '\0')) {
+        snprintf(dst->plmn, sizeof(dst->plmn), "%s", cfg->plmn);
+    }
+}
+
+static void comm_populate_cellular_detail_from_netif(const netif_info_t *cellular_info)
+{
+    cellular_detail_info_t *dst = &g_communication_service.cellular_info;
+    const char *active_if = nm_cellular_get_active_if();
+
+    if (cellular_info == NULL) return;
+
+    snprintf(dst->manufacturer, sizeof(dst->manufacturer), "%s",
+             cellular_info->cellular_info.manufacturer[0] ? cellular_info->cellular_info.manufacturer : "-");
+    snprintf(dst->model, sizeof(dst->model), "%s",
+             cellular_info->cellular_info.model_name[0] ? cellular_info->cellular_info.model_name : "-");
+    snprintf(dst->version, sizeof(dst->version), "%s",
+             cellular_info->cellular_info.version[0] ? cellular_info->cellular_info.version : "-");
+    snprintf(dst->imei, sizeof(dst->imei), "%s",
+             cellular_info->cellular_info.imei[0] ? cellular_info->cellular_info.imei : "-");
+    snprintf(dst->imsi, sizeof(dst->imsi), "%s",
+             cellular_info->cellular_info.imsi[0] ? cellular_info->cellular_info.imsi : "-");
+    snprintf(dst->iccid, sizeof(dst->iccid), "%s",
+             cellular_info->cellular_info.iccid[0] ? cellular_info->cellular_info.iccid : "-");
+    snprintf(dst->sim_status, sizeof(dst->sim_status), "%s",
+             cellular_info->cellular_info.sim_status[0] ? cellular_info->cellular_info.sim_status : "Unknown");
+    snprintf(dst->apn, sizeof(dst->apn), "%s",
+             cellular_info->cellular_cfg.apn[0] ? cellular_info->cellular_cfg.apn : "-");
+    snprintf(dst->isp, sizeof(dst->isp), "%s",
+             cellular_info->cellular_info.operator[0] ? cellular_info->cellular_info.operator : "-");
+    snprintf(dst->network_type, sizeof(dst->network_type), "%s",
+             cellular_info->cellular_info.network_type[0] ? cellular_info->cellular_info.network_type : "-");
+    snprintf(dst->band, sizeof(dst->band), "%s",
+             cellular_info->cellular_info.band[0] ? cellular_info->cellular_info.band : "-");
+    snprintf(dst->duplex_mode, sizeof(dst->duplex_mode), "%s",
+             cellular_info->cellular_info.duplex_mode[0] ? cellular_info->cellular_info.duplex_mode : "-");
+    snprintf(dst->bandwidth, sizeof(dst->bandwidth), "%s",
+             cellular_info->cellular_info.bandwidth[0] ? cellular_info->cellular_info.bandwidth : "-");
+    snprintf(dst->plmn_id, sizeof(dst->plmn_id), "%s",
+             cellular_info->cellular_info.plmn_id[0] ? cellular_info->cellular_info.plmn_id : "-");
+    snprintf(dst->cell_id, sizeof(dst->cell_id), "%s",
+             cellular_info->cellular_info.cell_id[0] ? cellular_info->cellular_info.cell_id : "-");
+    snprintf(dst->lac, sizeof(dst->lac), "%s",
+             cellular_info->cellular_info.lac[0] ? cellular_info->cellular_info.lac : "-");
+    snprintf(dst->register_status, sizeof(dst->register_status), "%s",
+             cellular_info->cellular_info.registration_status[0] ? cellular_info->cellular_info.registration_status : "Unknown");
+    snprintf(dst->transport, sizeof(dst->transport), "%s",
+             cellular_info->cellular_info.transport[0]
+                 ? cellular_info->cellular_info.transport
+                 : (nm_cellular_is_usb_active() ? "USB" : "UART"));
+    snprintf(dst->interface_name, sizeof(dst->interface_name), "%s",
+             active_if ? active_if : (cellular_info->if_name ? cellular_info->if_name : ""));
+    dst->at_requires_disconnect = communication_cellular_at_requires_disconnect();
+
+    dst->arfcn = cellular_info->cellular_info.arfcn;
+    dst->pci = cellular_info->cellular_info.pci;
+    dst->csq = cellular_info->cellular_info.csq_value;
+    dst->csq_level = cellular_info->cellular_info.csq_level;
+    dst->rssi = cellular_info->cellular_info.rssi;
+    dst->signal_level = cellular_info->cellular_info.csq_level;
+    dst->rsrp = cellular_info->cellular_info.rsrp;
+    dst->rsrq = cellular_info->cellular_info.rsrq;
+    dst->sinr = cellular_info->cellular_info.sinr;
+
+    if (cellular_info->state == NETIF_STATE_UP) {
+        dst->network_status = COMM_STATUS_CONNECTED;
+        snprintf(dst->ipv4_address, sizeof(dst->ipv4_address),
+                 "%d.%d.%d.%d", cellular_info->ip_addr[0], cellular_info->ip_addr[1],
+                 cellular_info->ip_addr[2], cellular_info->ip_addr[3]);
+        snprintf(dst->ipv4_gateway, sizeof(dst->ipv4_gateway),
+                 "%d.%d.%d.%d", cellular_info->gw[0], cellular_info->gw[1],
+                 cellular_info->gw[2], cellular_info->gw[3]);
+    } else {
+        dst->network_status = (cellular_info->state == NETIF_STATE_DOWN)
+                                  ? COMM_STATUS_DISCONNECTED
+                                  : COMM_STATUS_UNAVAILABLE;
+        dst->ipv4_address[0] = '\0';
+        dst->ipv4_gateway[0] = '\0';
+        dst->connection_duration_sec = 0;
+    }
+}
+
 /**
- * @brief Cellular/4G ready callback
- * @note Only collects hardware info, does NOT auto-connect
- *       Connection decision is made by check_all_ready_and_decide()
+ * @brief Adaptive cellular ready callback (USB NCM/RNDIS > UART7 4G)
+ * @note Init only; connect/DHCP/PPP runs via check_all_ready_and_decide()
  */
 static void on_cellular_ready(const char *if_name, aicam_result_t result)
 {
@@ -3804,64 +3992,44 @@ static void on_cellular_ready(const char *if_name, aicam_result_t result)
     comm_check_required_netif_failed(COMM_TYPE_CELLULAR, result);
     
     if (result == AICAM_OK) {
-        LOG_SVC_INFO("Cellular/4G initialized and ready");
+        const char *active_if = nm_cellular_get_active_if();
+        LOG_SVC_INFO("Cellular (%s, transport=%s) initialized and ready",
+                     active_if ? active_if : "cell",
+                     nm_cellular_is_usb_active() ? "USB" : "UART");
         g_communication_service.cellular_initialized = AICAM_TRUE;
         g_communication_service.cellular_available = AICAM_TRUE;
 
-        //set cellular settings
-        aicam_result_t ret = communication_cellular_set_settings(&g_communication_service.cellular_settings);
-        if (ret != AICAM_OK) {
-            LOG_SVC_ERROR("Failed to set cellular settings: %d", ret);
+        /* Push saved NVS cellular settings when user has configured any non-default option;
+         * otherwise mirror the modem's active APN/PDP settings (e.g. from AT+QICSGP=1). */
+        aicam_bool_t has_nvs_cellular_cfg =
+            (g_communication_service.cellular_settings.apn[0] != '\0' ||
+             g_communication_service.cellular_settings.plmn[0] != '\0' ||
+             g_communication_service.cellular_settings.pin_code[0] != '\0' ||
+             g_communication_service.cellular_settings.authentication != CELLULAR_AUTH_NONE ||
+             g_communication_service.cellular_settings.enable_roaming)
+            ? AICAM_TRUE : AICAM_FALSE;
+        if (has_nvs_cellular_cfg) {
+            aicam_result_t ret = communication_cellular_set_settings(&g_communication_service.cellular_settings);
+            if (ret != AICAM_OK) {
+                LOG_SVC_WARN("Failed to push saved cellular settings: %d", ret);
+            }
         }
         
         // Get cellular info
         netif_info_t cellular_info;
-        if (nm_get_netif_info(NETIF_NAME_4G_CAT1, &cellular_info) == AICAM_OK) {
-            // Copy cellular info to our structure
-            strncpy(g_communication_service.cellular_info.imei, 
-                    cellular_info.cellular_info.imei,
-                    sizeof(g_communication_service.cellular_info.imei) - 1);
-            strncpy(g_communication_service.cellular_info.imsi,
-                    cellular_info.cellular_info.imsi,
-                    sizeof(g_communication_service.cellular_info.imsi) - 1);
-            strncpy(g_communication_service.cellular_info.iccid,
-                    cellular_info.cellular_info.iccid,
-                    sizeof(g_communication_service.cellular_info.iccid) - 1);
-            strncpy(g_communication_service.cellular_info.model,
-                    cellular_info.cellular_info.model_name,
-                    sizeof(g_communication_service.cellular_info.model) - 1);
-            strncpy(g_communication_service.cellular_info.version,
-                    cellular_info.cellular_info.version,
-                    sizeof(g_communication_service.cellular_info.version) - 1);
-            strncpy(g_communication_service.cellular_info.isp,
-                    cellular_info.cellular_info.operator,
-                    sizeof(g_communication_service.cellular_info.isp) - 1);
-            strncpy(g_communication_service.cellular_info.network_type,
-                    cellular_info.cellular_info.network_type,
-                    sizeof(g_communication_service.cellular_info.network_type) - 1);
-            strncpy(g_communication_service.cellular_info.plmn_id,
-                    cellular_info.cellular_info.plmn_id,
-                    sizeof(g_communication_service.cellular_info.plmn_id) - 1);
-            strncpy(g_communication_service.cellular_info.cell_id,
-                    cellular_info.cellular_info.cell_id,
-                    sizeof(g_communication_service.cellular_info.cell_id) - 1);
-            strncpy(g_communication_service.cellular_info.lac,
-                    cellular_info.cellular_info.lac,
-                    sizeof(g_communication_service.cellular_info.lac) - 1);
-            strncpy(g_communication_service.cellular_info.register_status,
-                    cellular_info.cellular_info.registration_status,
-                    sizeof(g_communication_service.cellular_info.register_status) - 1);
-            g_communication_service.cellular_info.csq = cellular_info.cellular_info.csq_value;
-            g_communication_service.cellular_info.csq_level = cellular_info.cellular_info.csq_level;
-            g_communication_service.cellular_info.rssi = cellular_info.cellular_info.rssi;
-            g_communication_service.cellular_info.signal_level = cellular_info.cellular_info.csq_level;
-            
-            
-            LOG_SVC_INFO("Cellular IMEI: %s", g_communication_service.cellular_info.imei);
-            LOG_SVC_INFO("Cellular ISP: %s", g_communication_service.cellular_info.isp);
-            LOG_SVC_INFO("Cellular Signal: %d dBm (CSQ: %d)", 
-                        g_communication_service.cellular_info.rssi,
-                        g_communication_service.cellular_info.csq);
+        if (nm_get_netif_info(NETIF_NAME_CELLULAR, &cellular_info) == AICAM_OK) {
+            if (!has_nvs_cellular_cfg) {
+                comm_sync_cellular_settings_from_netif(&cellular_info.cellular_cfg, AICAM_FALSE);
+            }
+            comm_populate_cellular_detail_from_netif(&cellular_info);
+            LOG_SVC_INFO("Cellular Model=%s, APN=%s, Band=%s, IMEI=%s, ISP=%s, Signal=%d dBm (RSRP=%ld)",
+                         g_communication_service.cellular_info.model,
+                         g_communication_service.cellular_info.apn,
+                         g_communication_service.cellular_info.band,
+                         g_communication_service.cellular_info.imei,
+                         g_communication_service.cellular_info.isp,
+                         g_communication_service.cellular_info.rssi,
+                         (long)g_communication_service.cellular_info.rsrp);
         }
         
         // Update type info cache
@@ -3871,8 +4039,9 @@ static void on_cellular_ready(const char *if_name, aicam_result_t result)
         LOG_SVC_INFO("Cellular initialization completed in %u ms", init_time);
 
 #if NETIF_WIFI_HALOW_IS_ENABLE
-        /* 4G-first mode: skip HaLow init when 4G succeeded */
-        if (comm_prefers_cellular_over_halow_init()) {
+        /* Skip HaLow if active cellular transport shares PWR_HALOW_NAME (UART7 or PWR_CAT1 USB). */
+        if (comm_prefers_cellular_over_halow_init() &&
+            (!nm_cellular_is_usb_active() || strcmp(PWR_USB_CELLULAR_NAME, PWR_HALOW_NAME) == 0)) {
             g_communication_service.halow_ready = AICAM_TRUE;
         }
 #endif
@@ -3885,7 +4054,7 @@ static void on_cellular_ready(const char *if_name, aicam_result_t result)
         g_communication_service.stats.last_error_code = result;
 
 #if NETIF_WIFI_HALOW_IS_ENABLE
-        /* 4G-first mode: fall back to HaLow when 4G init fails */
+        /* 4G-first mode: fall back to HaLow when cellular init fails */
         if (comm_prefers_cellular_over_halow_init()) {
             (void)comm_start_halow_init_fallback(
                 "Cellular failed, starting fallback HaLow initialization...");
@@ -3923,13 +4092,13 @@ static void on_poe_ready(const char *if_name, aicam_result_t result)
         g_communication_service.poe_available = AICAM_TRUE;
         /* PoE is exclusive with HaLow (shared EXTI15): treat HaLow as unavailable. */
         g_communication_service.halow_available = AICAM_FALSE;
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
         /* PoE and 4G do not conflict; probe 4G so it stays selectable/usable. */
         if (g_communication_service.config.auto_start_cellular &&
             !g_communication_service.cellular_init_started) {
             g_communication_service.cellular_init_started = AICAM_TRUE;
             LOG_SVC_INFO("[PoE] Starting async 4G probe (PoE/4G coexist)");
-            (void)netif_init_manager_init_async(NETIF_NAME_4G_CAT1);
+            (void)netif_init_manager_init_async(NETIF_NAME_CELLULAR);
         }
 #endif
         
@@ -4010,9 +4179,15 @@ static void on_poe_ready(const char *if_name, aicam_result_t result)
         g_communication_service.stats.failed_connections++;
         g_communication_service.stats.last_error_code = result;
 #if NETIF_WIFI_HALOW_IS_ENABLE
-        /* PoE absent: HaLow was suppressed at boot (PoE priority) - fall back to probing it. */
-        (void)comm_start_halow_init_fallback(
-            "[PoE] Init failed, starting fallback HaLow initialization...");
+        /* PoE absent: HaLow was suppressed at boot (PoE priority) - fall back to probing it
+         * unless Cellular-first mode intentionally deferred HaLow until cellular finishes. */
+#if NETIF_CELLULAR_IS_ENABLE
+        if (!comm_prefers_cellular_over_halow_init() || g_communication_service.cellular_ready)
+#endif
+        {
+            (void)comm_start_halow_init_fallback(
+                "[PoE] Init failed, starting fallback HaLow initialization...");
+        }
 #endif
     }
     
@@ -4242,11 +4417,16 @@ static void communication_stop_conflicting(communication_type_t target)
     if (target != COMM_TYPE_HALOW) {
         netif_state_t st = nm_get_netif_state(NETIF_NAME_WIFI_HALOW);
         if (st != NETIF_STATE_DEINIT) {
-            LOG_SVC_INFO("%s switch: stopping/deinit HaLow to enforce mutual exclusion",
-                         communication_type_to_string(target));
-            (void)nm_ctrl_netif_down(NETIF_NAME_WIFI_HALOW);
-            (void)nm_ctrl_netif_deinit(NETIF_NAME_WIFI_HALOW);
-            g_communication_service.halow_initialized = AICAM_FALSE;
+            if (target == COMM_TYPE_CELLULAR && nm_cellular_is_usb_active() &&
+                strcmp(PWR_USB_CELLULAR_NAME, PWR_HALOW_NAME) != 0) {
+                (void)nm_ctrl_netif_down(NETIF_NAME_WIFI_HALOW);
+            } else {
+                LOG_SVC_INFO("%s switch: stopping/deinit HaLow to enforce mutual exclusion",
+                             communication_type_to_string(target));
+                (void)nm_ctrl_netif_down(NETIF_NAME_WIFI_HALOW);
+                (void)nm_ctrl_netif_deinit(NETIF_NAME_WIFI_HALOW);
+                g_communication_service.halow_initialized = AICAM_FALSE;
+            }
         }
     }
 #endif
@@ -4261,14 +4441,19 @@ static void communication_stop_conflicting(communication_type_t target)
         }
     }
 #endif
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (target == COMM_TYPE_HALOW) {
-        netif_state_t st = nm_get_netif_state(NETIF_NAME_4G_CAT1);
+        netif_state_t st = nm_get_netif_state(NETIF_NAME_CELLULAR);
         if (st != NETIF_STATE_DEINIT) {
-            LOG_SVC_INFO("HaLow switch: stopping/deinit cellular to enforce mutual exclusion");
-            (void)nm_ctrl_netif_down(NETIF_NAME_4G_CAT1);
-            (void)nm_ctrl_netif_deinit(NETIF_NAME_4G_CAT1);
-            g_communication_service.cellular_initialized = AICAM_FALSE;
+            if (nm_cellular_is_usb_active() &&
+                strcmp(PWR_USB_CELLULAR_NAME, PWR_HALOW_NAME) != 0) {
+                (void)nm_ctrl_netif_down(NETIF_NAME_CELLULAR);
+            } else {
+                LOG_SVC_INFO("HaLow switch: stopping/deinit Cellular to release shared %s rail", PWR_HALOW_NAME);
+                (void)nm_ctrl_netif_down(NETIF_NAME_CELLULAR);
+                (void)nm_ctrl_netif_deinit(NETIF_NAME_CELLULAR);
+                g_communication_service.cellular_initialized = AICAM_FALSE;
+            }
         }
     }
 #endif
@@ -4663,8 +4848,12 @@ aicam_bool_t communication_get_auto_priority(void)
 
 communication_status_t communication_cellular_get_status(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE
-    if (!g_communication_service.initialized || !g_communication_service.cellular_available) {
+#if NETIF_CELLULAR_IS_ENABLE
+    if (!g_communication_service.initialized) {
+        return COMM_STATUS_UNAVAILABLE;
+    }
+    comm_refresh_cellular_availability();
+    if (!g_communication_service.cellular_available) {
         return COMM_STATUS_UNAVAILABLE;
     }
     
@@ -4681,9 +4870,18 @@ aicam_result_t communication_cellular_get_settings(cellular_connection_settings_
         return AICAM_ERROR_INVALID_PARAM;
     }
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    if (g_communication_service.cellular_available &&
+        (g_communication_service.cellular_settings.apn[0] == '\0' ||
+         g_communication_service.cellular_settings.plmn[0] == '\0')) {
+        netif_config_t live_cfg = {0};
+        if (nm_get_netif_cfg(NETIF_NAME_CELLULAR, &live_cfg) == AICAM_OK) {
+            comm_sync_cellular_settings_from_netif(&live_cfg.cellular_cfg, AICAM_FALSE);
+        }
     }
     
     *settings = g_communication_service.cellular_settings;
@@ -4699,7 +4897,7 @@ aicam_result_t communication_cellular_set_settings(const cellular_connection_set
         return AICAM_ERROR_INVALID_PARAM;
     }
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
@@ -4709,7 +4907,7 @@ aicam_result_t communication_cellular_set_settings(const cellular_connection_set
     
     // Apply to netif configuration
     netif_config_t cellular_cfg = {0};
-    nm_get_netif_cfg(NETIF_NAME_4G_CAT1, &cellular_cfg);
+    nm_get_netif_cfg(NETIF_NAME_CELLULAR, &cellular_cfg);
     
     strncpy(cellular_cfg.cellular_cfg.apn, settings->apn, sizeof(cellular_cfg.cellular_cfg.apn) - 1);
     strncpy(cellular_cfg.cellular_cfg.user, settings->username, sizeof(cellular_cfg.cellular_cfg.user) - 1);
@@ -4721,7 +4919,7 @@ aicam_result_t communication_cellular_set_settings(const cellular_connection_set
     strncpy(cellular_cfg.cellular_cfg.plmn, settings->plmn, sizeof(cellular_cfg.cellular_cfg.plmn) - 1);
     cellular_cfg.cellular_cfg.plmn[sizeof(cellular_cfg.cellular_cfg.plmn) - 1] = '\0';
     
-    aicam_result_t result = nm_set_netif_cfg(NETIF_NAME_4G_CAT1, &cellular_cfg);
+    aicam_result_t result = nm_set_netif_cfg(NETIF_NAME_CELLULAR, &cellular_cfg);
     
     if (result == AICAM_OK) {
         LOG_SVC_INFO("Cellular settings applied: APN=%s, Auth=%d", 
@@ -4738,7 +4936,7 @@ aicam_result_t communication_cellular_set_settings(const cellular_connection_set
 
 aicam_result_t communication_cellular_save_settings(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
@@ -4790,7 +4988,7 @@ aicam_result_t communication_cellular_save_settings(void)
 
 aicam_result_t communication_cellular_connect(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
@@ -4800,7 +4998,7 @@ aicam_result_t communication_cellular_connect(void)
     }
     
     // Check current state
-    netif_state_t state = nm_get_netif_state(NETIF_NAME_4G_CAT1);
+    netif_state_t state = nm_get_netif_state(NETIF_NAME_CELLULAR);
     if (state == NETIF_STATE_UP) {
         LOG_SVC_INFO("Cellular already connected");
         return AICAM_OK;
@@ -4809,39 +5007,38 @@ aicam_result_t communication_cellular_connect(void)
     if (state == NETIF_STATE_DEINIT) {
         // Need to initialize first
         LOG_SVC_INFO("Initializing cellular before connect...");
-        aicam_result_t init_result = nm_ctrl_netif_init(NETIF_NAME_4G_CAT1);
+        aicam_result_t init_result = nm_ctrl_netif_init(NETIF_NAME_CELLULAR);
         if (init_result != AICAM_OK) {
             LOG_SVC_ERROR("Failed to initialize cellular: %d", init_result);
             return init_result;
         }
     }
     
-    LOG_SVC_INFO("Connecting cellular network...");
+    const char *active_if = nm_cellular_get_active_if();
+    LOG_SVC_INFO("Connecting cellular (%s, transport=%s)...",
+                 active_if ? active_if : NETIF_NAME_CELLULAR,
+                 nm_cellular_is_usb_active() ? "USB" : "UART");
     g_communication_service.cellular_connect_start_time = rtc_get_uptime_ms();
     
-    aicam_result_t result = nm_ctrl_netif_up(NETIF_NAME_4G_CAT1);
+    aicam_result_t result = nm_ctrl_netif_up(NETIF_NAME_CELLULAR);
     if (result == AICAM_OK) {
         // Update info
         g_communication_service.cellular_info.network_status = COMM_STATUS_CONNECTED;
         g_communication_service.cellular_info.connection_start_time = rtc_get_timeStamp();
         
-        // Get IP info
+        // Sync full cellular & IP info
         netif_info_t info;
-        if (nm_get_netif_info(NETIF_NAME_4G_CAT1, &info) == AICAM_OK) {
-            snprintf(g_communication_service.cellular_info.ipv4_address,
-                     sizeof(g_communication_service.cellular_info.ipv4_address),
-                     "%d.%d.%d.%d", info.ip_addr[0], info.ip_addr[1],
-                     info.ip_addr[2], info.ip_addr[3]);
-            snprintf(g_communication_service.cellular_info.ipv4_gateway,
-                     sizeof(g_communication_service.cellular_info.ipv4_gateway),
-                     "%d.%d.%d.%d", info.gw[0], info.gw[1], info.gw[2], info.gw[3]);
+        if (nm_get_netif_info(NETIF_NAME_CELLULAR, &info) == AICAM_OK) {
+            comm_populate_cellular_detail_from_netif(&info);
         }
         
         update_type_info_cache();
 
         //sta ready
         service_set_sta_ready(AICAM_TRUE);
-        LOG_SVC_INFO("Cellular connected: IP=%s", g_communication_service.cellular_info.ipv4_address);
+        LOG_SVC_INFO("Cellular connected (%s): IP=%s",
+                     g_communication_service.cellular_info.interface_name,
+                     g_communication_service.cellular_info.ipv4_address);
     } else {
         LOG_SVC_ERROR("Failed to connect cellular: %d", result);
         g_communication_service.cellular_info.network_status = COMM_STATUS_ERROR;
@@ -4855,13 +5052,13 @@ aicam_result_t communication_cellular_connect(void)
 
 aicam_result_t communication_cellular_disconnect(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
     //if already disconnected, return success
-    netif_state_t state = nm_get_netif_state(NETIF_NAME_4G_CAT1);
+    netif_state_t state = nm_get_netif_state(NETIF_NAME_CELLULAR);
     if (state != NETIF_STATE_UP) {
         LOG_SVC_INFO("Cellular is not connected");
         return AICAM_OK;
@@ -4869,7 +5066,7 @@ aicam_result_t communication_cellular_disconnect(void)
     
     LOG_SVC_INFO("Disconnecting cellular network...");
     
-    aicam_result_t result = nm_ctrl_netif_down(NETIF_NAME_4G_CAT1);
+    aicam_result_t result = nm_ctrl_netif_down(NETIF_NAME_CELLULAR);
     if (result == AICAM_OK) {
         g_communication_service.cellular_info.network_status = COMM_STATUS_DISCONNECTED;
         g_communication_service.cellular_info.connection_duration_sec = 0;
@@ -4891,35 +5088,65 @@ aicam_result_t communication_cellular_get_detail_info(cellular_detail_info_t *in
         return AICAM_ERROR_INVALID_PARAM;
     }
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    
-    // Always refresh before returning to ensure latest info
-    // aicam_result_t result = communication_cellular_refresh_info();
-    // if (result != AICAM_OK) {
-    //     LOG_SVC_WARN("Failed to refresh cellular info: %d, use cached info", result);
-    // }
+
+    /* Always synchronize live link state, transport, and IP from netif layer
+     * so unexpected disconnects (e.g. USB unplug) are reflected immediately. */
+    netif_info_t live_info;
+    if (nm_get_netif_info(NETIF_NAME_CELLULAR, &live_info) == AICAM_OK) {
+        comm_populate_cellular_detail_from_netif(&live_info);
+        /* On USB cellular modems (non-disruptive AT), the first boot-time RF query
+         * can occur right after cell camp before 5G/4G RSRP settles (yielding 0 bars).
+         * Perform one rate-limited live AT refresh so the UI shows real signal immediately. */
+        if (!g_communication_service.cellular_info.at_requires_disconnect &&
+            g_communication_service.cellular_info.network_status == COMM_STATUS_CONNECTED &&
+            g_communication_service.cellular_info.signal_level == 0 &&
+            g_communication_service.cellular_info.rsrp <= -32000) {
+            static uint32_t s_last_auto_rf_refresh_ms = 0;
+            uint32_t now_ms = osKernelGetTickCount();
+            if (s_last_auto_rf_refresh_ms == 0 ||
+                (uint32_t)(now_ms - s_last_auto_rf_refresh_ms) >= 10000U) {
+                s_last_auto_rf_refresh_ms = (now_ms != 0U) ? now_ms : 1U;
+                if (nm_ctrl_netif_refresh(NETIF_NAME_CELLULAR) == AICAM_OK &&
+                    nm_get_netif_info(NETIF_NAME_CELLULAR, &live_info) == AICAM_OK) {
+                    comm_populate_cellular_detail_from_netif(&live_info);
+                }
+            }
+        }
+    } else {
+        netif_state_t st = nm_get_netif_state(NETIF_NAME_CELLULAR);
+        g_communication_service.cellular_info.network_status =
+            (st == NETIF_STATE_UP) ? COMM_STATUS_CONNECTED :
+            (st == NETIF_STATE_DOWN) ? COMM_STATUS_DISCONNECTED : COMM_STATUS_UNAVAILABLE;
+        g_communication_service.cellular_info.at_requires_disconnect =
+            communication_cellular_at_requires_disconnect();
+        if (st != NETIF_STATE_UP) {
+            g_communication_service.cellular_info.ipv4_address[0] = '\0';
+            g_communication_service.cellular_info.ipv4_gateway[0] = '\0';
+            g_communication_service.cellular_info.connection_duration_sec = 0;
+        }
+    }
 
     // Update connection duration
     if (g_communication_service.cellular_info.network_status == COMM_STATUS_CONNECTED &&
         g_communication_service.cellular_info.connection_start_time > 0) {
         g_communication_service.cellular_info.connection_duration_sec =
             rtc_get_timeStamp() - g_communication_service.cellular_info.connection_start_time;
+    } else {
+        g_communication_service.cellular_info.connection_duration_sec = 0;
     }
 
     // Update DNS
     uint8_t dns_server[4] = {0};
-    aicam_result_t 
-    result = nm_ctrl_get_dns_server(0, dns_server);
-    if (result != AICAM_OK) {
-        LOG_SVC_ERROR("Failed to get DNS server: %d", result);
-        return result;
+    aicam_result_t result = nm_ctrl_get_dns_server(0, dns_server);
+    if (result == AICAM_OK) {
+        snprintf(g_communication_service.cellular_info.ipv4_dns,
+                 sizeof(g_communication_service.cellular_info.ipv4_dns),
+                 "%d.%d.%d.%d", dns_server[0], dns_server[1], dns_server[2], dns_server[3]);
     }
-    snprintf(g_communication_service.cellular_info.ipv4_dns,
-             sizeof(g_communication_service.cellular_info.ipv4_dns),
-             "%d.%d.%d.%d", dns_server[0], dns_server[1], dns_server[2], dns_server[3]);
 
     *info = g_communication_service.cellular_info;
     return AICAM_OK;
@@ -4930,102 +5157,66 @@ aicam_result_t communication_cellular_get_detail_info(cellular_detail_info_t *in
 
 aicam_result_t communication_cellular_refresh_info(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized || !g_communication_service.cellular_available) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
     
-    LOG_SVC_INFO("Refreshing cellular information...");
-    
-    // Need to be in DOWN state to refresh info (based on 4g_netif_usage.md)
-    netif_state_t state = nm_get_netif_state(NETIF_NAME_4G_CAT1);
+    aicam_bool_t need_disconnect = communication_cellular_at_requires_disconnect();
+    netif_state_t state = nm_get_netif_state(NETIF_NAME_CELLULAR);
     aicam_bool_t was_up = (state == NETIF_STATE_UP);
-    
-    if (was_up) {
-        LOG_SVC_INFO("Cellular is UP, getting info from cache...");
-        // Down the cellular network
-        aicam_result_t result = nm_ctrl_netif_down(NETIF_NAME_4G_CAT1);
+
+    LOG_SVC_INFO("Refreshing cellular information (transport=%s, need_disconnect=%d)...",
+                 communication_cellular_get_transport_name(), (int)need_disconnect);
+
+    if (need_disconnect && was_up) {
+        /* Standard UART PPP shares the serial link with AT: drop PPP first. */
+        aicam_result_t down_res = nm_ctrl_netif_down(NETIF_NAME_CELLULAR);
+        if (down_res != AICAM_OK) {
+            LOG_SVC_ERROR("Failed to down cellular network: %d", down_res);
+            return down_res;
+        }
+    }
+
+    /* Trigger live AT query (no disconnect on USB NCM/RNDIS!). */
+    aicam_result_t refresh_res = nm_ctrl_netif_refresh(NETIF_NAME_CELLULAR);
+    if (refresh_res != AICAM_OK) {
+        LOG_SVC_WARN("Cellular live AT refresh returned %d", refresh_res);
+    }
+
+    netif_info_t cellular_info;
+    aicam_result_t result = nm_get_netif_info(NETIF_NAME_CELLULAR, &cellular_info);
+    if (result != AICAM_OK) {
+        LOG_SVC_ERROR("Failed to get cellular info: %d", result);
+        if (need_disconnect && was_up) {
+            (void)nm_ctrl_netif_up(NETIF_NAME_CELLULAR);
+        }
+        return result;
+    }
+
+    comm_populate_cellular_detail_from_netif(&cellular_info);
+    comm_sync_cellular_settings_from_netif(&cellular_info.cellular_cfg, AICAM_TRUE);
+
+    LOG_SVC_INFO("Cellular info refreshed: Model=%s, APN=%s, Band=%s, Signal=%d dBm (RSRP=%ld)",
+                 g_communication_service.cellular_info.model,
+                 g_communication_service.cellular_info.apn,
+                 g_communication_service.cellular_info.band,
+                 g_communication_service.cellular_info.rssi,
+                 (long)g_communication_service.cellular_info.rsrp);
+
+    /* Restore UART PPP only if it was UP before we disconnected it. */
+    if (need_disconnect && was_up) {
+        result = nm_ctrl_netif_up(NETIF_NAME_CELLULAR);
         if (result != AICAM_OK) {
-            LOG_SVC_ERROR("Failed to down cellular network: %d", result);
+            LOG_SVC_ERROR("Failed to bring cellular network back up: %d", result);
             return result;
+        }
+        if (nm_get_netif_info(NETIF_NAME_CELLULAR, &cellular_info) == AICAM_OK) {
+            comm_populate_cellular_detail_from_netif(&cellular_info);
         }
     }
     
-    // Get netif info
-    netif_info_t cellular_info;
-    aicam_result_t result = nm_get_netif_info(NETIF_NAME_4G_CAT1, &cellular_info);
-    if (result != AICAM_OK) {
-        LOG_SVC_ERROR("Failed to get cellular info: %d", result);
-        return result;
-    }
-    
-    // Update our cache
-    strncpy(g_communication_service.cellular_info.imei, 
-            cellular_info.cellular_info.imei,
-            sizeof(g_communication_service.cellular_info.imei) - 1);
-    strncpy(g_communication_service.cellular_info.imsi,
-            cellular_info.cellular_info.imsi,
-            sizeof(g_communication_service.cellular_info.imsi) - 1);
-    strncpy(g_communication_service.cellular_info.iccid,
-            cellular_info.cellular_info.iccid,
-            sizeof(g_communication_service.cellular_info.iccid) - 1);
-    strncpy(g_communication_service.cellular_info.model,
-            cellular_info.cellular_info.model_name,
-            sizeof(g_communication_service.cellular_info.model) - 1);
-    strncpy(g_communication_service.cellular_info.version,
-            cellular_info.cellular_info.version,
-            sizeof(g_communication_service.cellular_info.version) - 1);
-    strncpy(g_communication_service.cellular_info.isp,
-            cellular_info.cellular_info.operator,
-            sizeof(g_communication_service.cellular_info.isp) - 1);
-    strncpy(g_communication_service.cellular_info.network_type,
-            cellular_info.cellular_info.network_type,
-            sizeof(g_communication_service.cellular_info.network_type) - 1);
-    strncpy(g_communication_service.cellular_info.plmn_id,
-            cellular_info.cellular_info.plmn_id,
-            sizeof(g_communication_service.cellular_info.plmn_id) - 1);
-    strncpy(g_communication_service.cellular_info.cell_id,
-            cellular_info.cellular_info.cell_id,
-            sizeof(g_communication_service.cellular_info.cell_id) - 1);
-    strncpy(g_communication_service.cellular_info.lac,
-            cellular_info.cellular_info.lac,
-            sizeof(g_communication_service.cellular_info.lac) - 1);
-    strncpy(g_communication_service.cellular_info.register_status,
-            cellular_info.cellular_info.registration_status,
-            sizeof(g_communication_service.cellular_info.register_status) - 1);
-    strncpy(g_communication_service.cellular_info.sim_status,
-            cellular_info.cellular_info.sim_status,
-            sizeof(g_communication_service.cellular_info.sim_status) - 1);
-    
-    g_communication_service.cellular_info.csq = cellular_info.cellular_info.csq_value;
-    g_communication_service.cellular_info.csq_level = cellular_info.cellular_info.csq_level;
-    g_communication_service.cellular_info.rssi = cellular_info.cellular_info.rssi;
-    g_communication_service.cellular_info.signal_level = cellular_info.cellular_info.csq_level;
-    
-    LOG_SVC_INFO("Cellular info refreshed: IMEI=%s, Signal=%d dBm",
-                g_communication_service.cellular_info.imei,
-                g_communication_service.cellular_info.rssi);
-
-    // Up the cellular network
-    result = nm_ctrl_netif_up(NETIF_NAME_4G_CAT1);
-    if (result != AICAM_OK) {
-        LOG_SVC_ERROR("Failed to up cellular network: %d", result);
-        return result;
-    }
-
-
-    // Get IP info
-    if (nm_get_netif_info(NETIF_NAME_4G_CAT1, &cellular_info) == AICAM_OK) {
-        snprintf(g_communication_service.cellular_info.ipv4_address,
-                 sizeof(g_communication_service.cellular_info.ipv4_address),
-                 "%d.%d.%d.%d", cellular_info.ip_addr[0], cellular_info.ip_addr[1],
-                 cellular_info.ip_addr[2], cellular_info.ip_addr[3]);
-        snprintf(g_communication_service.cellular_info.ipv4_gateway,
-                 sizeof(g_communication_service.cellular_info.ipv4_gateway),
-                 "%d.%d.%d.%d", cellular_info.gw[0], cellular_info.gw[1], cellular_info.gw[2], cellular_info.gw[3]);
-    }
-    
-    return AICAM_OK;
+    return (refresh_res == AICAM_OK) ? AICAM_OK : refresh_res;
 #else
     return AICAM_ERROR_UNAVAILABLE;
 #endif
@@ -5040,142 +5231,77 @@ aicam_result_t communication_cellular_send_at_command(const char *command,
         return AICAM_ERROR_INVALID_PARAM;
     }
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized || !g_communication_service.cellular_available) {
+        strncpy(response, "Error: Cellular module not available", response_size - 1);
+        response[response_size - 1] = '\0';
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    
-    // According to 4g_netif_usage.md, AT commands can only be sent when netif is DOWN
-    netif_state_t state = nm_get_netif_state(NETIF_NAME_4G_CAT1);
-    if (state != NETIF_STATE_DOWN) {
-        LOG_SVC_ERROR("Cannot send AT command: cellular must be in DOWN state");
-        strncpy(response, "Error: Cellular must be disconnected to send AT commands", response_size - 1);
+
+    /* UART PPP modems require network disconnect before AT; USB modems have
+     * a dedicated virtual serial AT port and run AT concurrently with data. */
+    if (communication_cellular_at_requires_disconnect()) {
+        netif_state_t state = nm_get_netif_state(NETIF_NAME_CELLULAR);
+        if (state != NETIF_STATE_DOWN) {
+            LOG_SVC_ERROR("Cannot send AT command on UART modem: cellular must be in DOWN state");
+            strncpy(response, "Error: Cellular must be disconnected to send AT commands", response_size - 1);
+            response[response_size - 1] = '\0';
+            return AICAM_ERROR_BUSY;
+        }
+    } else if (!modem_device_is_at_ready()) {
+        /* USB cellular: try attaching USB AT port on demand if not ready yet. */
+        if (modem_device_init_usb(1500) != MODEM_OK) {
+            strncpy(response, "Error: USB AT port not ready (device disconnected or unsupported)", response_size - 1);
+            response[response_size - 1] = '\0';
+            return AICAM_ERROR_UNAVAILABLE;
+        }
+    }
+
+    if (!modem_device_is_at_ready()) {
+        LOG_SVC_ERROR("Cannot send AT command: modem AT not ready (state=%d)", (int)modem_device_get_state());
+        strncpy(response, "Error: Modem AT channel is not ready", response_size - 1);
         response[response_size - 1] = '\0';
         return AICAM_ERROR_BUSY;
     }
-    
-    // Check modem state - must be in INIT state
-    modem_state_t modem_state = modem_device_get_state();
-    if (modem_state != MODEM_STATE_INIT) {
-        LOG_SVC_ERROR("Cannot send AT command: modem not in INIT state (current: %d)", modem_state);
-        strncpy(response, "Error: Modem not initialized or in PPP mode", response_size - 1);
-        response[response_size - 1] = '\0';
-        return AICAM_ERROR_BUSY;
-    }
-    
-    LOG_SVC_INFO("Sending AT command: %s", command);
-    
-    // Get external modem AT handle
-    extern modem_at_handle_t modem_at_handle;
-    
-    // Prepare AT command buffer (add \r\n if not present)
-    char at_cmd[MODEM_AT_CMD_LEN_MAXIMUM] = {0};
-    size_t cmd_len = strlen(command);
-    
-    if (cmd_len >= MODEM_AT_CMD_LEN_MAXIMUM - 3) {
-        LOG_SVC_ERROR("AT command too long: %zu bytes", cmd_len);
-        strncpy(response, "Error: AT command too long", response_size - 1);
-        response[response_size - 1] = '\0';
-        return AICAM_ERROR_INVALID_PARAM;
-    }
-    
-    // Copy command and ensure it ends with \r\n
-    strncpy(at_cmd, command, sizeof(at_cmd) - 3);
-    if (cmd_len < 2 || command[cmd_len - 1] != '\n') {
-        // Add \r\n if not present
-        if (cmd_len >= 1 && command[cmd_len - 1] == '\r') {
-            strcat(at_cmd, "\n");
-        } else {
-            strcat(at_cmd, "\r\n");
-        }
-    }
-    
-    // Allocate response buffers
-    int rsp_num = MODEM_AT_RSP_MAX_LINE_NUM;  // Request max lines
-    char *rsp_list[MODEM_AT_RSP_MAX_LINE_NUM] = {0};
-    aicam_bool_t alloc_failed = AICAM_FALSE;
-    
-    for (int i = 0; i < rsp_num; i++) {
-        rsp_list[i] = (char *)buffer_calloc(1, MODEM_AT_RSP_LEN_MAXIMUM);
-        if (rsp_list[i] == NULL) {
-            LOG_SVC_ERROR("Failed to allocate response buffer %d", i);
-            alloc_failed = AICAM_TRUE;
-            break;
-        }
-    }
-    
-    if (alloc_failed) {
-        // Free any allocated buffers
-        for (int i = 0; i < rsp_num; i++) {
-            if (rsp_list[i] != NULL) {
-                buffer_free(rsp_list[i]);
-                rsp_list[i] = NULL;
-            }
-        }
-        strncpy(response, "Error: Memory allocation failed", response_size - 1);
-        response[response_size - 1] = '\0';
-        return AICAM_ERROR_NO_MEMORY;
-    }
-    
-    // Set timeout (use default if not specified)
+
+    LOG_SVC_INFO("Sending AT command (%s): %s", communication_cellular_get_transport_name(), command);
+
     if (timeout_ms == 0) {
-        timeout_ms = 500;  // Default 500ms
+        timeout_ms = 5000;
     }
-    
-    // Send AT command and wait for response
-    int ret = modem_at_cmd_wait_rsp(&modem_at_handle, at_cmd, rsp_list, rsp_num, timeout_ms);
-    
-    aicam_result_t result = AICAM_OK;
-    
-    if (ret >= MODEM_OK && ret > 0) {
-        // Success - combine all response lines into output buffer
-        response[0] = '\0';
-        size_t total_len = 0;
-        
-        for (int i = 0; i < ret && i < rsp_num; i++) {
-            if (rsp_list[i] != NULL && rsp_list[i][0] != '\0') {
-                size_t line_len = strlen(rsp_list[i]);
-                
-                // Check if we have space for this line (plus newline and null terminator)
-                if (total_len + line_len + 2 < response_size) {
-                    if (total_len > 0) {
-                        strcat(response, "\n");
-                        total_len++;
-                    }
-                    strcat(response, rsp_list[i]);
-                    total_len += line_len;
-                } else {
-                    // Response buffer full
-                    LOG_SVC_WARN("Response buffer full, truncating at line %d", i);
-                    break;
-                }
+
+    int ret = modem_device_send_at(command, response, response_size, timeout_ms);
+    if (ret == MODEM_OK) {
+        LOG_SVC_INFO("AT command response: %s", response);
+        /* If user updated PDP context/APN/PLMN/roaming directly via AT write command, sync cached settings. */
+        if (((strncasecmp(command, "AT+QICSGP=", 10) == 0 ||
+              strncasecmp(command, "AT+CGDCONT=", 11) == 0 ||
+              strncasecmp(command, "AT+QCFG=\"roamservice\",", 22) == 0) &&
+             strchr(command, ',') != NULL) ||
+            (strncasecmp(command, "AT+COPS=", 8) == 0 && command[8] != '?')) {
+            netif_info_t live_info;
+            (void)nm_ctrl_netif_refresh(NETIF_NAME_CELLULAR);
+            if (nm_get_netif_info(NETIF_NAME_CELLULAR, &live_info) == AICAM_OK) {
+                comm_populate_cellular_detail_from_netif(&live_info);
+                comm_sync_cellular_settings_from_netif(&live_info.cellular_cfg, AICAM_TRUE);
             }
         }
-        
-        LOG_SVC_INFO("AT command response (%d lines): %s", ret, response);
-        result = AICAM_OK;
-        
+        return AICAM_OK;
     } else if (ret == MODEM_ERR_TIMEOUT) {
         LOG_SVC_ERROR("AT command timeout after %lu ms", (unsigned long)timeout_ms);
         strncpy(response, "Error: Command timeout", response_size - 1);
         response[response_size - 1] = '\0';
-        result = AICAM_ERROR_TIMEOUT;
-        
+        return AICAM_ERROR_TIMEOUT;
+    } else if (ret == MODEM_ERR_HW_NOT_CNT) {
+        LOG_SVC_ERROR("AT command failed: modem disconnected");
+        strncpy(response, "Error: Cellular modem disconnected", response_size - 1);
+        response[response_size - 1] = '\0';
+        return AICAM_ERROR_UNAVAILABLE;
     } else {
         LOG_SVC_ERROR("AT command failed with error: %d", ret);
         snprintf(response, response_size, "Error: AT command failed (code: %d)", ret);
-        result = AICAM_ERROR;
+        return AICAM_ERROR;
     }
-    
-    // Free response buffers
-    for (int i = 0; i < rsp_num; i++) {
-        if (rsp_list[i] != NULL) {
-            buffer_free(rsp_list[i]);
-            rsp_list[i] = NULL;
-        }
-    }
-    
-    return result;
 #else
     strncpy(response, "Error: Cellular support not enabled", response_size - 1);
     response[response_size - 1] = '\0';
@@ -5183,9 +5309,61 @@ aicam_result_t communication_cellular_send_at_command(const char *command,
 #endif
 }
 
+aicam_bool_t communication_cellular_at_requires_disconnect(void)
+{
+#if NETIF_CELLULAR_IS_ENABLE
+    if (nm_cellular_is_usb_active() || modem_device_is_usb_transport()) {
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+#else
+    return AICAM_TRUE;
+#endif
+}
+
+const char *communication_cellular_get_transport_name(void)
+{
+#if NETIF_CELLULAR_IS_ENABLE
+    const char *active_if = nm_cellular_get_active_if();
+#if NETIF_USB_NCM_IS_ENABLE
+    if (active_if != NULL && strcmp(active_if, NETIF_NAME_USB_NCM) == 0) {
+        return "USB (NCM)";
+    }
+#endif
+#if NETIF_USB_RNDIS_IS_ENABLE
+    if (active_if != NULL && strcmp(active_if, NETIF_NAME_USB_RNDIS) == 0) {
+        return "USB (RNDIS)";
+    }
+#endif
+    if (modem_device_is_usb_transport()) {
+        return "USB AT";
+    }
+#if NETIF_4G_CAT1_IS_ENABLE
+    if (active_if != NULL && strcmp(active_if, NETIF_NAME_4G_CAT1) == 0) {
+        return "UART (PPP)";
+    }
+#endif
+    if (modem_device_get_transport() == MODEM_TRANSPORT_UART7) {
+        return "UART (PPP)";
+    }
+#endif
+    return "none";
+}
+
+const char *communication_cellular_get_interface_name(void)
+{
+#if NETIF_CELLULAR_IS_ENABLE
+    const char *active_if = nm_cellular_get_active_if();
+    return active_if ? active_if : "";
+#else
+    return "";
+#endif
+}
+
 aicam_bool_t communication_cellular_is_available(void)
 {
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
+    comm_refresh_cellular_availability();
     return g_communication_service.cellular_available;
 #else
     return AICAM_FALSE;
@@ -5198,7 +5376,7 @@ aicam_result_t communication_cellular_get_imei(char *imei)
         return AICAM_ERROR_INVALID_PARAM;
     }
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
@@ -6537,7 +6715,7 @@ static int comm_cellular_cmd(int argc, char* argv[])
         return -1;
     }
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (!g_communication_service.cellular_available) {
         printf("Cellular module not available\r\n");
         return -1;
@@ -6590,8 +6768,13 @@ static int comm_cellular_cmd(int argc, char* argv[])
         
         printf("\r\n================== CELLULAR DETAILED INFO ==================\r\n");
         printf("Network Status: %s\r\n", communication_status_to_string(info.network_status));
+        printf("Transport: %s (if=%s, at_requires_disconnect=%s)\r\n",
+               info.transport[0] ? info.transport : "-",
+               info.interface_name[0] ? info.interface_name : "-",
+               info.at_requires_disconnect ? "true" : "false");
         printf("SIM Status: %s\r\n", info.sim_status);
         printf("\r\n--- Device Info ---\r\n");
+        printf("Manufacturer: %s\r\n", info.manufacturer);
         printf("Model: %s\r\n", info.model);
         printf("Version: %s\r\n", info.version);
         printf("IMEI: %s\r\n", info.imei);
@@ -6600,15 +6783,24 @@ static int comm_cellular_cmd(int argc, char* argv[])
         printf("\r\n--- Network Info ---\r\n");
         printf("ISP: %s\r\n", info.isp);
         printf("Network Type: %s\r\n", info.network_type);
+        printf("Band: %s\r\n", info.band);
+        printf("Duplex Mode: %s | Bandwidth: %s\r\n", info.duplex_mode, info.bandwidth);
         printf("Register Status: %s\r\n", info.register_status);
         printf("PLMN ID: %s\r\n", info.plmn_id);
-        printf("LAC: %s\r\n", info.lac);
-        printf("Cell ID: %s\r\n", info.cell_id);
+        printf("LAC/TAC: %s | Cell ID: %s\r\n", info.lac, info.cell_id);
+        if (info.arfcn >= 0) printf("ARFCN: %ld", (long)info.arfcn);
+        else printf("ARFCN: -");
+        if (info.pci >= 0) printf(" | PCI: %ld\r\n", (long)info.pci);
+        else printf(" | PCI: -\r\n");
         printf("\r\n--- Signal Info ---\r\n");
-        printf("Signal Level: %d\r\n", (int)info.signal_level);
-        printf("CSQ: %d\r\n", (int)info.csq);
-        printf("CSQ Level: %d\r\n", (int)info.csq_level);
-        printf("RSSI: %d dBm\r\n", (int)info.rssi);
+        printf("Signal Level: %d | CSQ: %d | RSSI: %d dBm\r\n",
+               (int)info.signal_level, (int)info.csq, (int)info.rssi);
+        if (info.rsrp != MODEM_RF_VALUE_INVALID) printf("RSRP: %ld dBm", (long)info.rsrp);
+        else printf("RSRP: -");
+        if (info.rsrq != MODEM_RF_VALUE_INVALID) printf(" | RSRQ: %ld dB", (long)info.rsrq);
+        else printf(" | RSRQ: -");
+        if (info.sinr != MODEM_RF_VALUE_INVALID) printf(" | SINR: %ld dB\r\n", (long)info.sinr);
+        else printf(" | SINR: -\r\n");
         printf("\r\n--- IPv4 Info ---\r\n");
         printf("Address: %s\r\n", info.ipv4_address);
         printf("Gateway: %s\r\n", info.ipv4_gateway);
@@ -6621,6 +6813,16 @@ static int comm_cellular_cmd(int argc, char* argv[])
         printf("Connection Duration: %lu seconds\r\n", (unsigned long)info.connection_duration_sec);
         printf("============================================================\r\n\r\n");
         return 0;
+
+    } else if (strcmp(argv[2], "at") == 0) {
+        if (argc < 4) {
+            printf("Usage: comm cellular at <AT_CMD>\r\n");
+            return -1;
+        }
+        char resp[512] = {0};
+        aicam_result_t result = communication_cellular_send_at_command(argv[3], resp, sizeof(resp), 5000);
+        printf("%s\r\n", resp);
+        return (result == AICAM_OK) ? 0 : -1;
         
     } else if (strcmp(argv[2], "refresh") == 0) {
         printf("Refreshing cellular information...\r\n");
@@ -6687,7 +6889,7 @@ static int comm_cellular_cmd(int argc, char* argv[])
         return -1;
     }
 #else
-    printf("Cellular support not enabled (NETIF_4G_CAT1_IS_ENABLE=0)\r\n");
+    printf("Cellular support not enabled (NETIF_CELLULAR_IS_ENABLE=0)\r\n");
     return -1;
 #endif
 }
@@ -6970,7 +7172,7 @@ static int comm_save_cmd(int argc, char* argv[])
     
     aicam_result_t result = communication_save_config_to_nvs();
     
-#if NETIF_4G_CAT1_IS_ENABLE
+#if NETIF_CELLULAR_IS_ENABLE
     if (result == AICAM_OK) {
         result = communication_cellular_save_settings();
     }

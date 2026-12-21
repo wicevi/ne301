@@ -547,7 +547,9 @@ static volatile uint8_t g_rndis_tx_run;
  * deinit/init churn) and give diag/netif call chains real headroom. */
 static uint8_t g_usb_dev_stack[4096] ALIGN_32 IN_PSRAM;
 static uint8_t g_usb_dev_tx_stack[4096] ALIGN_32 IN_PSRAM;
+#if 0 /* USB device boot disabled */
 static uint8_t g_usb_dev_boot_stack[4096] ALIGN_32 IN_PSRAM;
+#endif
 
 static const osThreadAttr_t rndis_dev_tx_attr = {
     .name = "usb_dev_tx",
@@ -1295,6 +1297,11 @@ static void usb_dev_life_unlock(void)
 
 int usb_cherry_device_init_ex(int with_rndis)
 {
+    /* USB device side disabled: USB1 is owned by host UE (RNDIS). */
+    (void)with_rndis;
+    printf("[USB-DEV] init disabled (host UE on USB1)\r\n");
+    return -1;
+#if 0 /* USB device side disabled */
     int ret = 0;
     uint8_t mac[6] = {0};
 
@@ -1386,6 +1393,7 @@ int usb_cherry_device_init_ex(int with_rndis)
     g_dev_inited = 1;
     usb_dev_life_unlock();
     return 0;
+#endif /* USB device side disabled */
 }
 
 int usb_cherry_device_init(void)
@@ -1577,6 +1585,7 @@ void usb_cherry_device_stuck_dump(void)
  * clocks/IRQ) — power saving. The boot task runs after
  * core_system_init, so the config manager is up when this reads it.
  */
+#if 0 /* USB device side disabled — host UE on USB1 */
 static void usb_dev_boot_task(void *argument)
 {
     (void)argument;
@@ -1615,18 +1624,12 @@ static const osThreadAttr_t usb_dev_boot_attr = {
     .stack_mem = g_usb_dev_boot_stack,
     .stack_size = sizeof(g_usb_dev_boot_stack),
 };
+#endif /* USB device side disabled */
 
+/* USB device boot entry — disabled (host UE on USB1). */
 int usb_cherry_device_boot_start(void)
 {
-    /* Create the life mutex before any other task can race init/deinit. */
-    if (usb_dev_life_mtx_ensure() != 0) {
-        printf("[USB-DEV] life mutex create failed\r\n");
-        return -1;
-    }
-    if (osThreadNew(usb_dev_boot_task, NULL, &usb_dev_boot_attr) == NULL) {
-        printf("[USB-DEV] boot task create failed\r\n");
-        return -1;
-    }
+    printf("[USB-DEV] boot disabled (host UE on USB1)\r\n");
     return 0;
 }
 

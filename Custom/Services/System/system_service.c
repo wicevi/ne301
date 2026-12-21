@@ -1725,14 +1725,16 @@ aicam_result_t system_controller_register_io_trigger(system_controller_t *contro
               * completion path reports it itself. */
              if (need_flush) {
                  uint32_t fb = upload_coordinator_get_flush_budget_ms();
-                 (void)upload_coordinator_drain(fb > 30000 ? fb + 2000 : 30000);
+                 uint32_t min_wait = upload_coordinator_get_network_wait_ms();
+                 (void)upload_coordinator_drain(fb > min_wait ? fb + 2000 : min_wait);
              }
          } else {
              /* Pure flush (or nothing due — e.g. timer wake inside a closed
               * SCHEDULED window): drain any pending uploads and go back to
               * sleep; no capture. */
              uint32_t fb = upload_coordinator_get_flush_budget_ms();
-             (void)upload_coordinator_drain(fb > 30000 ? fb + 2000 : 30000);
+             uint32_t min_wait = upload_coordinator_get_network_wait_ms();
+             (void)upload_coordinator_drain(fb > min_wait ? fb + 2000 : min_wait);
              system_service_task_completed();
          }
      }
@@ -2270,7 +2272,7 @@ static aicam_result_t prepare_for_sleep(void)
      * delete_record_files / move_record are between "remove .json" and "write
      * tombstone" - leaving .idx entries pointing at gone .json (stale PENDING,
      * upload retried forever). flush_active is set by do_flush_pass/drain. */
-    (void)system_service_wait_upload_before_sleep(30000);
+    (void)system_service_wait_upload_before_sleep(upload_coordinator_get_network_wait_ms());
 
     // Stop web/WebSocket server before any network teardown to avoid MG_EV_CLOSE
     // running while the stack is being deinited (which can cause hang).

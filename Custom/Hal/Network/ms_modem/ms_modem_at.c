@@ -1,5 +1,31 @@
 #include <string.h>
+#include "cmsis_os2.h"
 #include "ms_modem_at.h"
+
+static uint8_t is_at_final_result(const char *line)
+{
+    const char *p;
+    size_t len;
+
+    if (line == NULL) return 0;
+    p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+
+    if ((len == 2 && strncmp(p, "OK", 2) == 0) ||
+        (len == 5 && strncmp(p, "ERROR", 5) == 0) ||
+        (len == 10 && strncmp(p, "NO CARRIER", 10) == 0) ||
+        (len == 11 && strncmp(p, "NO DIALTONE", 11) == 0) ||
+        (len == 4 && strncmp(p, "BUSY", 4) == 0) ||
+        (len == 9 && strncmp(p, "NO ANSWER", 9) == 0) ||
+        strncmp(p, "CONNECT", 7) == 0 ||
+        strncmp(p, "+CME ERROR:", 11) == 0 ||
+        strncmp(p, "+CMS ERROR:", 11) == 0) {
+        return 1;
+    }
+    return 0;
+}
 
 /// @brief Parse response content after AT test command
 /// @param handle MODEM module handle
@@ -25,7 +51,7 @@ static int paser_at_test_rsp_handler(void *_handle_, int res, char **rsp_list, u
                 MODEM_LOGD("BACK RSP: %s", rsp_list[i]);
                 back_rsp_data = (char *)pvPortMalloc(strlen(rsp_list[i]) + 1);
                 if (back_rsp_data != NULL) {
-                    strcpy(back_rsp_data, rsp_list[1]);
+                    strcpy(back_rsp_data, rsp_list[i]);
                     if (xQueueSendToFront(handle->rsp_queue, &back_rsp_data, 0) == pdFAIL) {
                         vPortFree(back_rsp_data);
                     }
@@ -152,6 +178,16 @@ int modem_at_cmd_exec_with_opt(modem_at_handle_t *handle, const at_cmd_item_t *c
         if (cmd_item->cmd_len == 0) send_len = strlen(cmd_item->cmd);
         else send_len = cmd_item->cmd_len;
         do {
+            uint8_t got_final = 0;
+            uint32_t start_tick = osKernelGetTickCount();
+            uint32_t budget_ms = (cmd_item->timeout_ms > 0) ? cmd_item->timeout_ms : 500;
+            size_t echo_cmp_len = send_len;
+
+            while (echo_cmp_len > 0 &&
+                   (cmd_item->cmd[echo_cmp_len - 1] == '\r' || cmd_item->cmd[echo_cmp_len - 1] == '\n')) {
+                echo_cmp_len--;
+            }
+
             // Reset response queue
             reset_rsp_data_queue(handle->rsp_queue);
             // Send
@@ -159,31 +195,55 @@ int modem_at_cmd_exec_with_opt(modem_at_handle_t *handle, const at_cmd_item_t *c
             recode = handle->uart_tx_func((const uint8_t *)cmd_item->cmd, send_len, MODEM_AT_TX_TIMEOUT_DEFAULT);
             if (recode != send_len) {
                 MODEM_LOGE("Uart send failed(recode = %d)!", recode);
-                if (recode < 0) recode = MODEM_ERR_UART_FAILED;
+                if (recode == MODEM_ERR_HW_NOT_CNT) recode = MODEM_ERR_HW_NOT_CNT;
+                else if (recode < 0) recode = MODEM_ERR_UART_FAILED;
                 else if (recode == 0) recode = MODEM_ERR_TIMEOUT;
                 else recode = MODEM_ERR_INVALID_SIZE;
             } else recode = MODEM_OK;
             // Check if need to wait for response
             if (recode == MODEM_OK && cmd_item->expect_rsp_line > 0) {
-                while (rsp_num < cmd_item->expect_rsp_line && (xQueueReceive(handle->rsp_queue, &rsp_list[rsp_num], pdMS_TO_TICKS(cmd_item->timeout_ms)) == pdPASS)) {
-                    if (handle->is_filter_echo) {
-                        if (strstr(cmd_item->cmd, "\r\n") != NULL && send_len > 2 && strncmp(rsp_list[rsp_num], cmd_item->cmd, send_len - 2) == 0) {
+                uint16_t max_lines = cmd_item->expect_rsp_line;
+                if (max_lines > MODEM_AT_RSP_MAX_LINE_NUM) max_lines = MODEM_AT_RSP_MAX_LINE_NUM;
+
+                while (rsp_num < max_lines) {
+                    uint32_t wait_ms = budget_ms;
+                    if (cmd_item->stop_on_final) {
+                        uint32_t now_tick = osKernelGetTickCount();
+                        uint32_t elapsed = (now_tick >= start_tick) ? (now_tick - start_tick) : (UINT32_MAX - start_tick + now_tick);
+                        if (elapsed >= budget_ms) break;
+                        wait_ms = budget_ms - elapsed;
+                    }
+                    if (xQueueReceive(handle->rsp_queue, &rsp_list[rsp_num], pdMS_TO_TICKS(wait_ms)) != pdPASS) {
+                        break;
+                    }
+                    if (handle->is_filter_echo && echo_cmp_len > 0) {
+                        if (strlen(rsp_list[rsp_num]) == echo_cmp_len &&
+                            strncmp(rsp_list[rsp_num], cmd_item->cmd, echo_cmp_len) == 0) {
                             MODEM_LOGD("ECHO SKIP: %s", rsp_list[rsp_num]);
+                            vPortFree(rsp_list[rsp_num]);
+                            rsp_list[rsp_num] = NULL;
                             continue; // Skip echo command
                         }
                     }
                     MODEM_LOGD("RX <= (%d): %s", strlen(rsp_list[rsp_num]), rsp_list[rsp_num]);
                     rsp_num++;
-                    if (rsp_num == 1 && cmd_item->expect_rsp_line > 1 && strstr(rsp_list[0], "+CME ERROR:")) {
-                        MODEM_LOGE("CME ERROR: %s", rsp_list[0]);
+                    if (cmd_item->stop_on_final && is_at_final_result(rsp_list[rsp_num - 1])) {
+                        got_final = 1;
+                        break;
+                    }
+                    if (rsp_num == 1 && max_lines > 1 &&
+                        (strstr(rsp_list[0], "+CME ERROR:") || strstr(rsp_list[0], "+CMS ERROR:") ||
+                         strcmp(rsp_list[0], "ERROR") == 0)) {
+                        MODEM_LOGE("AT ERROR: %s", rsp_list[0]);
                         recode = MODEM_ERR_FAILED;
+                        got_final = 1;
                         break;
                     }
                 }
                 // Confirm response content
-                if (rsp_num < cmd_item->expect_rsp_line) {
+                if (!got_final && rsp_num < max_lines) {
                     if (recode == MODEM_OK) recode = MODEM_ERR_TIMEOUT;
-                } else {
+                } else if (rsp_num > 0) {
                     recode = MODEM_OK;
                     for (i = 0; i < rsp_num; i++) {
                         if (cmd_item->expect_rsp[i] != NULL) {
@@ -224,9 +284,12 @@ int modem_at_cmd_exec_with_opt(modem_at_handle_t *handle, const at_cmd_item_t *c
                             // MODEM_LOGD("NO CHECK(%d): \"%s\"", i, rsp_list[i]);
                         }
                     }
+                } else {
+                    if (recode == MODEM_OK) recode = MODEM_ERR_TIMEOUT;
                 }
             }
-        } while ((retry_times++ < MODEM_AT_CMD_RETRY_TIME) && (rsp_num == 0) && (cmd_item->expect_rsp_line > 0));
+        } while ((retry_times++ < MODEM_AT_CMD_RETRY_TIME) && (rsp_num == 0) &&
+                 (cmd_item->expect_rsp_line > 0) && (recode != MODEM_ERR_HW_NOT_CNT));
     #if MODEM_AT_CMD_INTERVAL_DELAY > 0
         // Delay between commands
         osDelay(MODEM_AT_CMD_INTERVAL_DELAY);
@@ -271,8 +334,18 @@ int modem_at_cmd_list_exec(modem_at_handle_t *handle, const at_cmd_item_t *cmd_l
 /// @param urc_data URC data
 /// @return MODEM_OK: Processed/filtered, MODEM_ERR_NOT_SUPPORT: Not urc_data, others: Error code
 int modem_at_urc_data_filter(modem_at_handle_t *handle, const char *urc_data)
-{   
-    if (strcmp("RDY", urc_data) == 0) return MODEM_OK;
+{
+    (void)handle;
+    if (urc_data == NULL) return MODEM_ERR_INVALID_ARG;
+    if (strcmp("RDY", urc_data) == 0 ||
+        strcmp("APP RDY", urc_data) == 0 ||
+        strcmp("POWERED DOWN", urc_data) == 0 ||
+        strncmp("+QIND:", urc_data, 6) == 0 ||
+        strncmp("+QUSIM:", urc_data, 7) == 0 ||
+        strncmp("+QNETDEVSTATUS:", urc_data, 15) == 0 ||
+        strncmp("+PBREADY", urc_data, 8) == 0) {
+        return MODEM_OK;
+    }
     return MODEM_ERR_NOT_SUPPORT;
 }
 /// @brief UART receive data processing function definition
@@ -347,6 +420,7 @@ int modem_at_test(modem_at_handle_t *handle, uint8_t *is_ate1, uint32_t timeout_
 		.cmd_len = 0,
         .timeout_ms = timeout_ms,
         .expect_rsp_line = ((is_ate1 == NULL) ? 1 : 2),
+        .stop_on_final = 1,
 		.expect_rsp = {NULL, NULL},
 		.handler = paser_at_test_rsp_handler,
         .user_data = (void *)is_ate1
@@ -395,9 +469,151 @@ int modem_at_cmd_wait_rsp(modem_at_handle_t *handle, const char *cmd, char **rsp
         .cmd_len = 0,
         .timeout_ms = timeout_ms,
         .expect_rsp_line = rsp_num,
+        .stop_on_final = 1,
         .expect_rsp = {0},
         .handler = paser_at_wait_rsp_handler,
         .user_data = (void *)rsp_list
     };
     return modem_at_cmd_exec(handle, &cmd_item);
+}
+
+int modem_at_cmd_wait_final(modem_at_handle_t *handle, const char *cmd, char **rsp_list, uint16_t max_lines, uint32_t timeout_ms)
+{
+    return modem_at_cmd_wait_rsp(handle, cmd, rsp_list, max_lines, timeout_ms);
+}
+
+int modem_at_cmd_wait_async(modem_at_handle_t *handle, const char *cmd,
+                            char **rsp_list, uint16_t max_lines,
+                            uint32_t ok_timeout_ms,
+                            uint32_t post_ok_total_ms,
+                            uint32_t first_async_ms,
+                            uint32_t next_async_ms,
+                            uint8_t post_ok_only_on_bare_ok,
+                            at_async_done_cb_t done_cb,
+                            void *done_user_data)
+{
+    uint16_t rsp_num = 0;
+    uint16_t send_len;
+    size_t echo_cmp_len;
+    uint32_t start_tick;
+    uint8_t got_final = 0;
+    uint8_t ended_with_ok = 0;
+    int tx_ret;
+
+    if (handle == NULL || cmd == NULL || rsp_list == NULL || max_lines == 0) {
+        return MODEM_ERR_INVALID_ARG;
+    }
+    if (handle->state < MODEM_AT_STATE_INIT) {
+        return MODEM_ERR_INVALID_STATE;
+    }
+    if (max_lines > MODEM_AT_RSP_MAX_LINE_NUM) {
+        max_lines = MODEM_AT_RSP_MAX_LINE_NUM;
+    }
+    if (ok_timeout_ms == 0) {
+        ok_timeout_ms = 5000;
+    }
+
+    if (xSemaphoreTake(handle->uart_tx_mutex, pdMS_TO_TICKS(MODEM_AT_TX_MUTEX_TAKE_TIMEOUT)) != pdPASS) {
+        return MODEM_ERR_MUTEX;
+    }
+
+    send_len = (uint16_t)strlen(cmd);
+    echo_cmp_len = send_len;
+    while (echo_cmp_len > 0 && (cmd[echo_cmp_len - 1] == '\r' || cmd[echo_cmp_len - 1] == '\n')) {
+        echo_cmp_len--;
+    }
+
+    reset_rsp_data_queue(handle->rsp_queue);
+    MODEM_LOGD("TX(async) => (%d): %-32s", send_len, cmd);
+    tx_ret = handle->uart_tx_func((const uint8_t *)cmd, send_len, MODEM_AT_TX_TIMEOUT_DEFAULT);
+    if (tx_ret != send_len) {
+        xSemaphoreGive(handle->uart_tx_mutex);
+        if (tx_ret == MODEM_ERR_HW_NOT_CNT) return MODEM_ERR_HW_NOT_CNT;
+        if (tx_ret < 0) return MODEM_ERR_UART_FAILED;
+        return (tx_ret == 0) ? MODEM_ERR_TIMEOUT : MODEM_ERR_INVALID_SIZE;
+    }
+
+    /* Phase 1: collect response lines until 3GPP final result (OK / ERROR / +CME/+CMS ERROR). */
+    start_tick = osKernelGetTickCount();
+    while (rsp_num < max_lines) {
+        char *line = NULL;
+        uint32_t now_tick = osKernelGetTickCount();
+        uint32_t elapsed = (now_tick >= start_tick) ? (now_tick - start_tick) : (UINT32_MAX - start_tick + now_tick);
+        if (elapsed >= ok_timeout_ms) {
+            break;
+        }
+        if (xQueueReceive(handle->rsp_queue, &line, pdMS_TO_TICKS(ok_timeout_ms - elapsed)) != pdPASS) {
+            break;
+        }
+        if (line == NULL) {
+            continue;
+        }
+        if (handle->is_filter_echo && echo_cmp_len > 0 &&
+            strlen(line) == echo_cmp_len &&
+            strncmp(line, cmd, echo_cmp_len) == 0) {
+            vPortFree(line);
+            continue;
+        }
+        strncpy(rsp_list[rsp_num], line, MODEM_AT_RSP_LEN_MAXIMUM - 1);
+        rsp_list[rsp_num][MODEM_AT_RSP_LEN_MAXIMUM - 1] = '\0';
+        vPortFree(line);
+        MODEM_LOGD("RX1 <= %s", rsp_list[rsp_num]);
+        rsp_num++;
+
+        if (is_at_final_result(rsp_list[rsp_num - 1])) {
+            got_final = 1;
+            if (strcmp(rsp_list[rsp_num - 1], "OK") == 0) {
+                ended_with_ok = 1;
+            }
+            break;
+        }
+    }
+
+    /* Phase 2: for two-phase commands that return OK first and async URC results later
+     * (e.g. AT+QPING, AT+QIDNSGIP, AT+QNTP), keep collecting while holding uart_tx_mutex. */
+    if (ended_with_ok && post_ok_total_ms > 0 && rsp_num < max_lines &&
+        (!post_ok_only_on_bare_ok || rsp_num == 1)) {
+        uint32_t post_start = osKernelGetTickCount();
+        uint16_t post_count = 0;
+
+        while (rsp_num < max_lines) {
+            char *line = NULL;
+            uint32_t now_tick = osKernelGetTickCount();
+            uint32_t elapsed = (now_tick >= post_start) ? (now_tick - post_start) : (UINT32_MAX - post_start + now_tick);
+            uint32_t remaining;
+            uint32_t wait_ms;
+
+            if (elapsed >= post_ok_total_ms) {
+                break;
+            }
+            remaining = post_ok_total_ms - elapsed;
+            wait_ms = (post_count == 0) ? first_async_ms : next_async_ms;
+            if (wait_ms == 0 || wait_ms > remaining) {
+                wait_ms = remaining;
+            }
+
+            if (xQueueReceive(handle->rsp_queue, &line, pdMS_TO_TICKS(wait_ms)) != pdPASS) {
+                break;
+            }
+            if (line == NULL) {
+                continue;
+            }
+            strncpy(rsp_list[rsp_num], line, MODEM_AT_RSP_LEN_MAXIMUM - 1);
+            rsp_list[rsp_num][MODEM_AT_RSP_LEN_MAXIMUM - 1] = '\0';
+            vPortFree(line);
+            MODEM_LOGD("RX2 <= %s", rsp_list[rsp_num]);
+            rsp_num++;
+            post_count++;
+
+            if (done_cb != NULL && done_cb(rsp_list[rsp_num - 1], post_count, done_user_data)) {
+                break;
+            }
+        }
+    }
+
+    xSemaphoreGive(handle->uart_tx_mutex);
+    if (rsp_num == 0 && !got_final) {
+        return MODEM_ERR_TIMEOUT;
+    }
+    return (int)rsp_num;
 }

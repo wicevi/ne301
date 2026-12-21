@@ -40,6 +40,8 @@
 #define NETIF_ETH_WAN_SBUF_CHANGE_IDLE_TIME (10)
 #define NETIF_ETH_WAN_W5500_FW_VERSION      (0x04) ///< W5500 firmware version 0.4
 
+/* Standard UART7 PPP/AT cellular path ("4g") — used as fallback when no USB
+ * cellular module is attached on USB1 (USB priority > UART priority). */
 #define NETIF_4G_CAT1_IS_ENABLE             (1)
 #define NETIF_4G_CAT1_INIT_TIMEOUT_MS       (10000)
 #define NETIF_4G_CAT1_CNT_TIMEOUT_MS        (20000)
@@ -49,24 +51,29 @@
 #define NETIF_4G_CAT1_PPP_SEND_TIMEOUT      (50)
 #define NETIF_4G_CAT1_TRY_CNT               (3)
 
-/* USB RNDIS netif ("ue"): 4G modem uplink over CherryUSB host RNDIS.
- * The modem must be in RNDIS usbnet mode (Quectel AT+QCFG). */
+/* USB RNDIS netif ("ur"): host-side NIC (ifconfig ur init/up, or via "cell").
+ * Uses PWR_USB_CELLULAR_NAME (module power) + USB1 host (PWR_USB) + USB virtual serial AT. */
 #define NETIF_USB_RNDIS_IS_ENABLE            (1)
 #define NETIF_USB_RNDIS_ACTIVATE_TIMEOUT_MS  (30000)
-#define NETIF_USB_RNDIS_DHCP_TIMEOUT_MS      (30000)
+#define NETIF_USB_RNDIS_DHCP_TIMEOUT_MS      (45000)
 #define NETIF_USB_RNDIS_UP_TIMEOUT_MS        (3000)
-#define NETIF_USB_RNDIS_STABLE_TIME_MS       (3000)
 #define NETIF_USB_RNDIS_DEFAULT_IP_MODE      (NETIF_IP_MODE_DHCP)
 #define NETIF_USB_RNDIS_DEFAULT_IP           {192, 168, 10, 100}
 #define NETIF_USB_RNDIS_DEFAULT_MASK         {255, 255, 255, 0}
 #define NETIF_USB_RNDIS_DEFAULT_GW           {192, 168, 10, 1}
-#if defined(STM32N6_DK_BOARD)
-    #define NETIF_USB_RNDIS_IS_CAT1_MODULE       (0)
-#else
-    /* Production board: the USB net device is the on-board EG912U CAT1
-     * modem — init it over the AT UART (identity/SIM/signal, RNDIS mode). */
-    #define NETIF_USB_RNDIS_IS_CAT1_MODULE       (1)
-#endif
+/* 1: after USB host enum, open USB virtual serial AT for info/QCFG/QNETDEVCTL. */
+#define NETIF_USB_MODEM_AT_IS_ENABLE         (1)
+
+/* USB CDC-NCM netif ("un"): host-side NIC (uses PWR_USB_CELLULAR_NAME + PWR_USB).
+ * Exclusive with "ur" (shared USB1 host). */
+#define NETIF_USB_NCM_IS_ENABLE              (1)
+#define NETIF_USB_NCM_ACTIVATE_TIMEOUT_MS    (30000)
+#define NETIF_USB_NCM_DHCP_TIMEOUT_MS        (45000)
+#define NETIF_USB_NCM_UP_TIMEOUT_MS          (3000)
+#define NETIF_USB_NCM_DEFAULT_IP_MODE        (NETIF_IP_MODE_DHCP)
+#define NETIF_USB_NCM_DEFAULT_IP             {192, 168, 10, 100}
+#define NETIF_USB_NCM_DEFAULT_MASK           {255, 255, 255, 0}
+#define NETIF_USB_NCM_DEFAULT_GW             {192, 168, 10, 1}
 
 #ifndef NETIF_WIFI_HALOW_IS_ENABLE
 #define NETIF_WIFI_HALOW_IS_ENABLE            (1)
@@ -96,9 +103,16 @@
 #define NETIF_NAME_WIFI_HALOW               "hw"
 #define NETIF_NAME_ETH_WAN                  "wn"
 #define NETIF_NAME_4G_CAT1                  "4g"
-#define NETIF_NAME_USB_RNDIS                "ue"
+#define NETIF_NAME_USB_RNDIS                "ur"
+#define NETIF_NAME_USB_NCM                  "un"
+/* Adaptive cellular alias ("cell"): prefers USB cellular ("un" NCM / "ur" RNDIS)
+ * on USB1 over standard UART7 ("4g") PPP. Direct manual control via ifconfig
+ * 4g|ur|un remains supported alongside automatic boot/reconnect on "cell". */
+#define NETIF_CELLULAR_IS_ENABLE            (NETIF_4G_CAT1_IS_ENABLE || NETIF_USB_RNDIS_IS_ENABLE || NETIF_USB_NCM_IS_ENABLE)
+#define NETIF_NAME_CELLULAR                 "cell"
 #ifndef NETIF_USB_DEV_IS_ENABLE
-#define NETIF_USB_DEV_IS_ENABLE              (1)
+/* USB device "ud" netif disabled — host UE moved to USB1. */
+#define NETIF_USB_DEV_IS_ENABLE              (0)
 #endif
 #define NETIF_NAME_USB_DEV                  "ud"
 #if NETIF_ETH_WAN_IS_ENABLE
@@ -159,6 +173,7 @@ typedef enum {
     NETIF_CMD_STATE,                        // Get state command
     NETIF_CMD_DOWN,                         // Disable command
     NETIF_CMD_UNINIT,                       // Destroy command
+    NETIF_CMD_REFRESH,                      // Refresh dynamic modem/interface info (no-disconnect on USB)
     NETIF_CMD_MAX,
 } netif_cmd_t;
 
@@ -249,24 +264,34 @@ typedef struct {
     char ppp_pre_at_cmds[8][64];           // PPP pre-AT command list (8 commands, 64 characters each)
 } cellular_config_t;
 
-/// @brief Cellular information
+/// @brief Cellular information (MUST stay layout-identical to modem_info_t)
 typedef struct {
     int csq_value;                       // Signal strength value (0~31, 99: no signal)
     int ber_value;                       // Bit error rate value
     int csq_level;                       // Signal strength level (0~5)
-    int rssi;                            // Received Signal Strength Indicator
+    int rssi;                            // Received Signal Strength Indicator (dBm)
     char model_name[64];                 // Device model name
     char imei[32];                       // Device IMEI
     char imsi[32];                       // SIM card IMSI
     char iccid[32];                      // SIM card ICCID
     char sim_status[32];                 // SIM card status
     char operator[32];                   // Current network operator name
-    char version[32];                    // Firmware version
+    char version[64];                    // Firmware version
     char plmn_id[8];                     // Current network PLMN ID
     char cell_id[32];                    // Current cell ID
-    char lac[32];                        // Location area code
-    char network_type[16];               // Network type
+    char lac[32];                        // Location/Tracking Area Code (LAC/TAC)
+    char network_type[32];               // Network access technology
     char registration_status[64];        // Network registration status
+    char manufacturer[32];               // Module manufacturer
+    char band[32];                       // Operating frequency band
+    char duplex_mode[8];                 // Duplex mode ("FDD", "TDD", "-")
+    char bandwidth[16];                  // Channel bandwidth
+    char transport[16];                  // Active transport ("USB (NCM)", "USB (RNDIS)", "UART (PPP)")
+    int32_t arfcn;                       // Channel number (NR-ARFCN / EARFCN), -1 if unavailable
+    int32_t pci;                         // Physical Cell ID, -1 if unavailable
+    int32_t rsrp;                        // RSRP in dBm, -32768 if unavailable
+    int32_t rsrq;                        // RSRQ in dB, -32768 if unavailable
+    int32_t sinr;                        // SINR in dB, -32768 if unavailable
 } cellular_info_t;
 
 /// @brief Wireless scan information
@@ -322,7 +347,7 @@ typedef enum {
 ///        (SDK event thread, ISR thread, USB thread...) — keep it short and
 ///        non-blocking (update a flag / set an event; no netif calls, no
 ///        waits). data is only valid during the call.
-/// @param if_name Interface name ("wl"/"ap"/"hw"/"wn"/"4g"/"ue"/"ud")
+/// @param if_name Interface name ("wl"/"ap"/"hw"/"wn"/"4g"/"ur"/"un"/"ud")
 /// @param event Event kind
 /// @param data Event payload (AP_STA_*: const uint8_t mac[6], else NULL)
 /// @param user_ctx Context registered with nm_subscribe_netif_event()
@@ -492,6 +517,21 @@ int nm_ctrl_netif_down(const char *if_name);
 /// @param if_name Network interface name
 /// @return Error code
 int nm_ctrl_netif_deinit(const char *if_name);
+
+/// @brief Refresh dynamic information for a network interface (e.g. cellular RF/SIM info)
+/// @param if_name Network interface name
+/// @return Error code
+int nm_ctrl_netif_refresh(const char *if_name);
+
+/// @brief Get the currently active physical cellular interface ("un", "ur", or "4g"), or NULL if none.
+const char *nm_cellular_get_active_if(void);
+
+/// @brief Return 1 if the active cellular transport is USB ("un" or "ur"), 0 otherwise.
+int nm_cellular_is_usb_active(void);
+
+/// @brief Enable/query low-power fast-boot mode for cellular init (skip heavy RF info dump).
+void nm_cellular_set_fast_boot(uint8_t enable);
+uint8_t nm_cellular_is_fast_boot(void);
 
 /// @brief Get default network interface name
 /// @param None

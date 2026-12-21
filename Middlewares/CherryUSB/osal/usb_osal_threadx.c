@@ -21,9 +21,9 @@ usb_osal_thread_t usb_osal_thread_create(const char *name, uint32_t stack_size, 
 
     tx_byte_allocate(&usb_byte_pool, (VOID **)&thread_ptr, USB_ALIGN_UP(sizeof(TX_THREAD), 4) + stack_size + 32, TX_NO_WAIT);
     if (thread_ptr == TX_NULL) {
+        /* Never spin forever — that starves the system until IWDG (~16s). */
         USB_LOG_ERR("Create thread %s failed\r\n", name);
-        while (1) {
-        }
+        return NULL;
     }
 
     /* NE301 local patch: ThreadX stores the name POINTER (no copy), but
@@ -77,8 +77,7 @@ usb_osal_sem_t usb_osal_sem_create(uint32_t initial_count)
     tx_byte_allocate(&usb_byte_pool, (VOID **)&sem_ptr, sizeof(TX_SEMAPHORE), TX_NO_WAIT);
     if (sem_ptr == TX_NULL) {
         USB_LOG_ERR("Create semaphore failed\r\n");
-        while (1) {
-        }
+        return NULL;
     }
 
     tx_semaphore_create(sem_ptr, "usbh_sem", initial_count);
@@ -145,7 +144,11 @@ int usb_osal_mutex_take(usb_osal_mutex_t mutex)
 {
     int ret = 0;
 
-    ret = tx_mutex_get((TX_MUTEX *)mutex, TX_WAIT_FOREVER);
+    if (mutex == NULL) {
+        return -USB_ERR_INVAL;
+    }
+    /* Cap wait: a dead holder (disconnect mid-control) must not IWDG us. */
+    ret = tx_mutex_get((TX_MUTEX *)mutex, 3000);
     if (ret == TX_SUCCESS) {
         ret = 0;
     } else if ((ret == TX_WAIT_ABORTED) || (ret == TX_NO_INSTANCE)) {
@@ -288,7 +291,8 @@ void *usb_osal_malloc(size_t size)
 {
     CHAR *pointer = TX_NULL;
 
-    tx_byte_allocate(&usb_byte_pool, (VOID **)&pointer, size, TX_WAIT_FOREVER);
+    /* NO_WAIT: WAIT_FOREVER on an exhausted pool hangs the hub/enum path. */
+    tx_byte_allocate(&usb_byte_pool, (VOID **)&pointer, size, TX_NO_WAIT);
 
     return pointer;
 }
@@ -346,14 +350,12 @@ void usb_osal_init(uint8_t *mem, uint32_t mem_size)
     thread = usb_osal_thread_create("usb_osal", 2048, TX_MAX_PRIORITIES - 1, usb_osal_thread, NULL);
     if (thread == NULL) {
         USB_LOG_ERR("Create usb_osal_thread failed\r\n");
-        while (1) {
-        }
+        return;
     }
 
     usb_osal_mq = usb_osal_mq_create(32);
     if (usb_osal_mq == NULL) {
         USB_LOG_ERR("Create usb_osal_mq failed\r\n");
-        while (1) {
-        }
+        return;
     }
 }

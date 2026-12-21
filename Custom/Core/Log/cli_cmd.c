@@ -469,6 +469,10 @@ static int usb_cmd(int argc, char* argv[])
             LOG_SIMPLE("usb host: %s\r\n", usb_cherry_host_is_inited() ? "running" : "stopped");
             return 0;
         }
+        if (strcmp(argv[2], "lsusb") == 0) {
+            extern int lsusb(int argc, char **argv);
+            return lsusb(argc - 2, argv + 2);
+        }
         if (strcmp(argv[2], "uvc") == 0) {
             const char *op = (argc >= 4) ? argv[3] : "";
             if (strcmp(op, "info") == 0) {
@@ -534,6 +538,7 @@ static int usb_cmd(int argc, char* argv[])
         }
         goto usage;
     }
+#if 0 /* USB device side disabled — host UE on USB1 */
     if (strcmp(argv[1], "device") == 0) {
         if (strcmp(argv[2], "init") == 0) {
             int ret = usb_cherry_device_init();
@@ -555,10 +560,11 @@ static int usb_cmd(int argc, char* argv[])
         }
         goto usage;
     }
+#endif
 usage:
-    LOG_SIMPLE("Usage: usb host <init|deinit|status|uvc ...>\r\n");
+    LOG_SIMPLE("Usage: usb host <init|deinit|status|lsusb [-v|-t]|uvc ...>\r\n");
     LOG_SIMPLE("       usb host uvc <info|open w h [alt]|close|start|stop|stat|capture [ms]|dump [off [len]]>\r\n");
-    LOG_SIMPLE("       usb device <init|deinit|status>\r\n");
+    /* LOG_SIMPLE("       usb device <init|deinit|status>\r\n"); */
     return -1;
 }
 

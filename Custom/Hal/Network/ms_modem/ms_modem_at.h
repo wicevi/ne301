@@ -28,7 +28,7 @@ extern "C" {
  */
 #define MODEM_AT_CMD_LEN_MAXIMUM			    (256)   /* Maximum AT command length */
 #define MODEM_AT_RSP_LEN_MAXIMUM			    (256)   /* Maximum AT response length */
-#define MODEM_AT_RSP_MAX_LINE_NUM               (16)     /* Maximum number of AT response lines */
+#define MODEM_AT_RSP_MAX_LINE_NUM               (24)     /* Maximum number of AT response lines */
 
 #define MODEM_AT_TX_TIMEOUT_DEFAULT		        (500)   /* UART default send timeout */
 #define MODEM_AT_TX_MUTEX_TAKE_TIMEOUT          (15000) /* AT command send mutex acquisition timeout */
@@ -87,6 +87,7 @@ typedef struct {
     void *user_data;        // User data
 
     uint16_t expect_rsp_line;                       // Expected number of response lines
+    uint8_t stop_on_final;                          // Stop collecting lines once a 3GPP final result code arrives
 	char *expect_rsp[MODEM_AT_RSP_MAX_LINE_NUM];    // Expected response data content
 	at_rsp_handler_t handler;                       // User processing callback function after receiving response data
 } at_cmd_item_t;
@@ -131,6 +132,18 @@ int modem_at_set_echo_filter(modem_at_handle_t *handle, uint8_t is_filter);
 int modem_at_cmd_wait_ok(modem_at_handle_t *handle, const char *cmd, uint32_t timeout_ms);
 int modem_at_cmd_wait_str(modem_at_handle_t *handle, const char *cmd, const char *rsp_str, uint32_t timeout_ms);
 int modem_at_cmd_wait_rsp(modem_at_handle_t *handle, const char *cmd, char **rsp_list, uint16_t rsp_num, uint32_t timeout_ms);
+typedef uint8_t (*at_async_done_cb_t)(const char *line, uint16_t post_ok_count, void *user_data);
+
+int modem_at_cmd_wait_final(modem_at_handle_t *handle, const char *cmd, char **rsp_list, uint16_t max_lines, uint32_t timeout_ms);
+int modem_at_cmd_wait_async(modem_at_handle_t *handle, const char *cmd,
+                            char **rsp_list, uint16_t max_lines,
+                            uint32_t ok_timeout_ms,
+                            uint32_t post_ok_total_ms,
+                            uint32_t first_async_ms,
+                            uint32_t next_async_ms,
+                            uint8_t post_ok_only_on_bare_ok,
+                            at_async_done_cb_t done_cb,
+                            void *done_user_data);
 
 #ifdef __cplusplus
 }

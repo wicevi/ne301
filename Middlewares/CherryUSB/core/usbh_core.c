@@ -576,11 +576,21 @@ int usbh_enumerate(struct usbh_hubport *hport)
 #endif
     USB_LOG_INFO("Enumeration success, start loading class driver\r\n");
     hport->bus->event_handler(hport->bus->busid, hport->parent->index, hport->port, USB_INTERFACE_ANY, USBH_EVENT_DEVICE_CONFIGURED);
-    /*search supported class driver*/
-    for (uint8_t i = 0; i < hport->config.config_desc.bNumInterfaces; i++) {
+    /*search supported class driver (walk all slots: composite modems can have
+     * non-contiguous bInterfaceNumber, e.g. 0,1,2,3,5,6 with bNumInterfaces=6)*/
+    for (uint8_t i = 0; i < CONFIG_USBHOST_MAX_INTERFACES; i++) {
+        if (hport->config.intf[i].altsetting_num == 0) {
+            continue;
+        }
         intf_desc = &hport->config.intf[i].altsetting[0].intf_desc;
 
-        USB_ASSERT_MSG(intf_desc->bInterfaceNumber == i, "Interface number mismatch, do not support non-standard device\r\n");
+        if (intf_desc->bInterfaceNumber != i) {
+            USB_LOG_ERR("Interface number mismatch (%u != %u), skip\r\n",
+                        intf_desc->bInterfaceNumber, i);
+            hport->bus->event_handler(hport->bus->busid, hport->parent->index,
+                                      hport->port, i, USBH_EVENT_INTERFACE_UNSUPPORTED);
+            continue;
+        }
 
         struct usbh_class_driver *class_driver = (struct usbh_class_driver *)usbh_find_class_driver(intf_desc->bInterfaceClass,
                                                                                                     intf_desc->bInterfaceSubClass,
@@ -600,11 +610,25 @@ int usbh_enumerate(struct usbh_hubport *hport)
         }
         hport->config.intf[i].class_driver = class_driver;
         USB_LOG_INFO("Loading %s class driver on interface %u\r\n", class_driver->driver_name, i);
-        ret = CLASS_CONNECT(hport, i);
-        if (ret >= 0) {
-            hport->bus->event_handler(hport->bus->busid, hport->parent->index, hport->port, i, USBH_EVENT_INTERFACE_START);
+        {
+            int conn_ret = CLASS_CONNECT(hport, i);
+            if (conn_ret >= 0) {
+                hport->bus->event_handler(hport->bus->busid, hport->parent->index, hport->port, i, USBH_EVENT_INTERFACE_START);
+            } else {
+                hport->config.intf[i].class_driver = NULL;
+                hport->config.intf[i].priv = NULL;
+                if (conn_ret != -USB_ERR_NODEV) {
+                    USB_LOG_WRN("Class driver %s connect failed on intf %u (ret=%d)\r\n",
+                                class_driver->driver_name, i, conn_ret);
+                }
+                if (!hport->connected) {
+                    ret = conn_ret;
+                    goto errout;
+                }
+            }
         }
     }
+    ret = 0;
 
 errout:
     if (hport->raw_config_desc) {
@@ -620,15 +644,23 @@ void usbh_hubport_release(struct usbh_hubport *hport)
         hport->connected = false;
         usbh_kill_urb(&hport->ep0_urb);
         usbh_free_devaddr(hport);
-        for (uint8_t i = 0; i < hport->config.config_desc.bNumInterfaces; i++) {
+        for (uint8_t i = 0; i < CONFIG_USBHOST_MAX_INTERFACES; i++) {
+            if (hport->config.intf[i].altsetting_num == 0 && hport->config.intf[i].class_driver == NULL) {
+                continue;
+            }
             if (hport->config.intf[i].class_driver && hport->config.intf[i].class_driver->disconnect) {
                 CLASS_DISCONNECT(hport, i);
             }
             hport->bus->event_handler(hport->bus->busid, hport->parent->index, hport->port, i, USBH_EVENT_INTERFACE_STOP);
         }
         hport->config.config_desc.bNumInterfaces = 0;
-        usb_osal_mutex_take(hport->mutex);
-        usb_osal_mutex_delete(hport->mutex);
+        if (hport->mutex != NULL) {
+            /* Timed take (see usb_osal_mutex_take); delete even on timeout so
+             * a wedged ep0 holder cannot leak the mutex forever. */
+            (void)usb_osal_mutex_take(hport->mutex);
+            usb_osal_mutex_delete(hport->mutex);
+            hport->mutex = NULL;
+        }
         USB_LOG_INFO("Device on Bus %u, Hub %u, Port %u disconnected\r\n", hport->bus->busid, hport->parent->index, hport->port);
         hport->bus->event_handler(hport->bus->busid, hport->parent->index, hport->port, USB_INTERFACE_ANY, USBH_EVENT_DEVICE_DISCONNECTED);
     }
@@ -717,7 +749,13 @@ int usbh_control_transfer(struct usbh_hubport *hport, struct usb_setup_packet *s
 
     urb = &hport->ep0_urb;
 
-    usb_osal_mutex_take(hport->mutex);
+    if (hport->mutex == NULL) {
+        return -USB_ERR_INVAL;
+    }
+    ret = usb_osal_mutex_take(hport->mutex);
+    if (ret < 0) {
+        return ret;
+    }
 
     usbh_print_setup(setup);
 
@@ -809,7 +847,7 @@ static void *usbh_list_all_interface_name(struct usbh_hub *hub, const char *devn
     for (uint8_t port = 0; port < hub->nports; port++) {
         hport = &hub->child[port];
         if (hport->connected) {
-            for (uint8_t itf = 0; itf < hport->config.config_desc.bNumInterfaces; itf++) {
+            for (uint8_t itf = 0; itf < CONFIG_USBHOST_MAX_INTERFACES; itf++) {
                 if (hport->config.intf[itf].class_driver && hport->config.intf[itf].class_driver->driver_name) {
                     if ((strncmp(hport->config.intf[itf].devname, devname, CONFIG_USBHOST_DEV_NAMELEN) == 0) && hport->config.intf[itf].priv)
                         return hport->config.intf[itf].priv;
@@ -849,7 +887,7 @@ static struct usbh_hubport *usbh_list_all_hubport(struct usbh_hub *hub, uint8_t 
         for (uint8_t port = 0; port < hub->nports; port++) {
             hport = &hub->child[port];
             if (hport->connected) {
-                for (uint8_t itf = 0; itf < hport->config.config_desc.bNumInterfaces; itf++) {
+                for (uint8_t itf = 0; itf < CONFIG_USBHOST_MAX_INTERFACES; itf++) {
                     if (hport->config.intf[itf].class_driver && hport->config.intf[itf].class_driver->driver_name) {
                         if (strcmp(hport->config.intf[itf].class_driver->driver_name, "hub") == 0) {
                             hub_next = hport->config.intf[itf].priv;
@@ -940,7 +978,7 @@ static void usbh_print_hubport_info(struct usbh_hubport *hport)
     USB_LOG_RAW("    bmAttributes: 0x%02x        \r\n", hport->config.config_desc.bmAttributes);
     USB_LOG_RAW("    bMaxPower: 0x%02x           \r\n", hport->config.config_desc.bMaxPower);
 
-    for (uint8_t i = 0; i < hport->config.config_desc.bNumInterfaces; i++) {
+    for (uint8_t i = 0; i < CONFIG_USBHOST_MAX_INTERFACES; i++) {
         for (uint8_t j = 0; j < hport->config.intf[i].altsetting_num; j++) {
             USB_LOG_RAW("    Interface Descriptor:\r\n");
             USB_LOG_RAW("      bLength: 0x%02x            \r\n", hport->config.intf[i].altsetting[j].intf_desc.bLength);
@@ -1079,7 +1117,10 @@ static void usbh_list_device(struct usbh_hub *hub, bool astree, bool verbose, in
                 }
             }
 
-            for (uint8_t intf = 0; intf < hport->config.config_desc.bNumInterfaces; intf++) {
+            for (uint8_t intf = 0; intf < CONFIG_USBHOST_MAX_INTERFACES; intf++) {
+                if (hport->config.intf[intf].altsetting_num == 0) {
+                    continue;
+                }
                 if (hport->config.intf[intf].class_driver && hport->config.intf[intf].class_driver->driver_name) {
                     if (astree) {
                         for (uint8_t j = 0; j < hub->index; j++) {
@@ -1102,8 +1143,8 @@ static void usbh_list_device(struct usbh_hub *hub, bool astree, bool verbose, in
                         USB_LOG_RAW("    ");
                     }
 
-                    USB_LOG_RAW("|__ Port %u: Dev %u, If 0 ClassDriver=none, %uM\r\n",
-                                hport->port, hport->dev_addr, speed_baud[hport->speed]);
+                    USB_LOG_RAW("|__ Port %u: Dev %u, If %u, ClassDriver=none, %uM\r\n",
+                                hport->port, hport->dev_addr, intf, speed_baud[hport->speed]);
                 }
             }
         }

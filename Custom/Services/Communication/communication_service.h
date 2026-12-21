@@ -22,7 +22,7 @@ extern "C" {
 #define MAX_KNOWN_NETWORKS 16
 #define MAX_UNKNOWN_NETWORKS 64
 #define MAX_SCAN_RESULTS 64
-#define STARTUP_TIMEOUT_MS  30000  // Startup connection decision timeout
+#define STARTUP_TIMEOUT_MS  40000  // Startup connection decision timeout (accommodates 5G RedCap cold boot)
 
 /**
  * @brief Communication type enumeration
@@ -99,25 +99,38 @@ typedef struct {
     char sim_status[32];                    // SIM card status string
     
     // Device info
+    char manufacturer[32];                  // Module manufacturer
     char model[64];                         // Device model
     char version[64];                       // Firmware version
     char imei[32];                          // Device IMEI
     char imsi[32];                          // SIM card IMSI
     char iccid[32];                         // SIM card ICCID
+    char transport[16];                     // Active transport (e.g., "USB (NCM)", "USB (RNDIS)", "UART (PPP)")
+    char interface_name[8];                 // Physical netif name ("un", "ur", "4g")
+    aicam_bool_t at_requires_disconnect;    // TRUE for UART PPP, FALSE for USB virtual serial AT
     
     // Network info
+    char apn[64];                           // Active APN (from AT+QICSGP / AT+CGDCONT)
     char isp[32];                           // Internet Service Provider
-    char network_type[16];                  // Network type (e.g., "LTE", "3G")
-    char register_status[32];               // Registration status
+    char network_type[32];                  // Network type (e.g., "NR5G-SA", "FDD LTE")
+    char band[32];                          // Operating frequency band (e.g., "NR5G BAND 78", "LTE BAND 3")
+    char duplex_mode[8];                    // Duplex mode ("FDD", "TDD", "-")
+    char bandwidth[16];                     // Channel bandwidth (e.g., "100 MHz", "20 MHz")
+    char register_status[64];               // Registration status
     char plmn_id[16];                       // PLMN ID
-    char lac[16];                           // Location Area Code
-    char cell_id[16];                       // Cell ID
+    char lac[32];                           // Location / Tracking Area Code (LAC/TAC)
+    char cell_id[32];                       // Cell ID
+    int32_t arfcn;                          // Channel number (NR-ARFCN / EARFCN), -1 if unavailable
+    int32_t pci;                            // Physical Cell ID, -1 if unavailable
     
     // Signal info
     int32_t signal_level;                   // Signal level (0-5)
     int32_t csq;                            // CSQ value (0-31, 99=unknown)
     int32_t csq_level;                      // CSQ level (0-5)
     int32_t rssi;                           // RSSI in dBm
+    int32_t rsrp;                           // RSRP in dBm (-32768 if unavailable)
+    int32_t rsrq;                           // RSRQ in dB (-32768 if unavailable)
+    int32_t sinr;                           // SINR in dB (-32768 if unavailable)
     
     // IP info - IPv4
     char ipv4_address[16];                  // IPv4 address
@@ -298,7 +311,7 @@ aicam_bool_t communication_if_is_auto_reconnecting(const char *if_name);
 
 /**
  * @brief Whether auto-reconnect is armed for a communication type
- *        (cellular covers both "4g" and "ue").
+ *        (cellular covers "un", "ur", and "4g").
  */
 aicam_bool_t communication_type_is_auto_reconnecting(communication_type_t type);
 
@@ -664,6 +677,23 @@ aicam_bool_t communication_cellular_is_available(void);
  * @return aicam_result_t Operation result
  */
 aicam_result_t communication_cellular_get_imei(char *imei);
+
+/**
+ * @brief Return AICAM_TRUE if sending AT commands requires disconnecting the
+ *        cellular network first (UART PPP), or AICAM_FALSE when AT runs over
+ *        an independent USB virtual serial port (NCM/RNDIS).
+ */
+aicam_bool_t communication_cellular_at_requires_disconnect(void);
+
+/**
+ * @brief Get active cellular transport short name ("usb", "uart", or "none").
+ */
+const char *communication_cellular_get_transport_name(void);
+
+/**
+ * @brief Get active physical cellular interface name ("un", "ur", "4g", or "").
+ */
+const char *communication_cellular_get_interface_name(void);
 
 /* ==================== PoE/Ethernet Management ==================== */
 

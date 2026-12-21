@@ -1,3 +1,6 @@
+#include <ctype.h>
+#include <stdlib.h>
+#include <strings.h>
 #include "ms_modem.h"
 #include "ms_modem_at.h"
 #include "ms_modem_at_cmd.h"
@@ -7,6 +10,13 @@
 #include "Hal/mem.h"
 #include "usart.h"
 #include "pwr.h"
+#include "usbh_quectel_at.h"
+#include "usb_errno.h"
+
+static volatile modem_transport_t modem_transport = MODEM_TRANSPORT_NONE;
+static osThreadId_t modem_usb_rx_task_handle = NULL;
+static volatile uint8_t modem_usb_rx_stop = 0;
+static modem_event_cb_t s_modem_event_cb = NULL;
 
 /// @brief UART related configuration
 #define MODULE_DEAL_MAX_TIME_MS         (10)        // Maximum processing time for module
@@ -57,7 +67,7 @@ const osThreadAttr_t modemRxTask_attributes = {
     .stack_size = sizeof(modem_rx_tread_stack),
 };
 /// @brief MODEM state
-modem_state_t modem_state = MODEM_STATE_UNINIT;
+volatile modem_state_t modem_state = MODEM_STATE_UNINIT;
 /// @brief MODEM AT handle
 modem_at_handle_t modem_at_handle = {0};
 /// @brief MODEM configuration parameters
@@ -317,11 +327,208 @@ void modem_rx_task(void *argument)
     }
 }
 
-int modem_device_init(void)
+static void modem_copy_trimmed(char *dst, size_t dst_size, const char *src, uint8_t strip_quotes)
+{
+    const char *start;
+    size_t len;
+
+    if (dst == NULL || dst_size == 0) return;
+    dst[0] = '\0';
+    if (src == NULL) return;
+
+    start = src;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') {
+        start++;
+    }
+    len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t' ||
+                       start[len - 1] == '\r' || start[len - 1] == '\n')) {
+        len--;
+    }
+    if (strip_quotes && len >= 2 && start[0] == '"' && start[len - 1] == '"') {
+        start++;
+        len -= 2;
+    }
+    if (len >= dst_size) {
+        len = dst_size - 1;
+    }
+    if (len > 0) {
+        memcpy(dst, start, len);
+    }
+    dst[len] = '\0';
+}
+
+static void modem_strip_prefix_copy(char *dst, size_t dst_size, const char *line, const char *prefix)
+{
+    const char *p = line;
+    size_t plen;
+
+    if (dst == NULL || dst_size == 0) return;
+    dst[0] = '\0';
+    if (line == NULL) return;
+
+    while (*p == ' ' || *p == '\t') p++;
+    if (prefix != NULL) {
+        plen = strlen(prefix);
+        if (strncmp(p, prefix, plen) == 0) {
+            p += plen;
+        }
+    }
+    modem_copy_trimmed(dst, dst_size, p, 1);
+}
+
+static int modem_split_csv(char *str, char *fields[], int max_fields)
+{
+    int count = 0;
+    char *p = str;
+
+    if (str == NULL || fields == NULL || max_fields <= 0) return 0;
+
+    while (count < max_fields) {
+        char *start = p;
+        char *end;
+        uint8_t in_quotes = 0;
+
+        while (*p != '\0') {
+            if (*p == '"') {
+                in_quotes = !in_quotes;
+            } else if (*p == ',' && !in_quotes) {
+                break;
+            }
+            p++;
+        }
+
+        end = p;
+        if (*p == ',') {
+            *p = '\0';
+            p++;
+        }
+
+        while (start < end && (*start == ' ' || *start == '\t')) start++;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+            end--;
+        }
+        if ((end - start) >= 2 && start[0] == '"' && end[-1] == '"') {
+            start++;
+            end--;
+        }
+        *end = '\0';
+        fields[count++] = start;
+
+        if (*p == '\0' && end == p) {
+            break;
+        }
+        if (end < p && *p == '\0') {
+            /* Trailing comma yielded a final empty field */
+            if (count < max_fields) {
+                fields[count++] = p;
+            }
+            break;
+        }
+    }
+    return count;
+}
+
+static uint8_t modem_parse_int_field(const char *s, int32_t *out)
+{
+    char *endptr = NULL;
+    long val;
+
+    if (s == NULL || out == NULL || s[0] == '\0' || strcmp(s, "-") == 0) {
+        return 0;
+    }
+    val = strtol(s, &endptr, 10);
+    if (endptr == s || *endptr != '\0') {
+        return 0;
+    }
+    *out = (int32_t)val;
+    return 1;
+}
+
+static uint8_t modem_rsp_has_ok(char **rsp_bufs, int count)
+{
+    if (rsp_bufs == NULL || count <= 0) return 0;
+    for (int i = count - 1; i >= 0; i--) {
+        if (rsp_bufs[i] != NULL && strstr(rsp_bufs[i], "OK") != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *modem_find_data_line(char **rsp_bufs, int count, const char *prefix)
+{
+    if (rsp_bufs == NULL || count <= 0) return NULL;
+    for (int i = 0; i < count; i++) {
+        if (rsp_bufs[i] == NULL || rsp_bufs[i][0] == '\0') continue;
+        if (strcmp(rsp_bufs[i], "OK") == 0 || strcmp(rsp_bufs[i], "ERROR") == 0 ||
+            strncmp(rsp_bufs[i], "+CME ERROR:", 11) == 0 || strncmp(rsp_bufs[i], "+CMS ERROR:", 11) == 0) {
+            continue;
+        }
+        if (prefix == NULL || strstr(rsp_bufs[i], prefix) != NULL) {
+            return rsp_bufs[i];
+        }
+    }
+    return NULL;
+}
+
+static void modem_format_lte_bw(const char *field, char *out, size_t out_size)
+{
+    int32_t code = -1;
+    static const char *const bw_table[] = {
+        "1.4 MHz", "3 MHz", "5 MHz", "10 MHz", "15 MHz", "20 MHz"
+    };
+    if (!modem_parse_int_field(field, &code) || code < 0) return;
+    if (code < (int32_t)(sizeof(bw_table) / sizeof(bw_table[0]))) {
+        snprintf(out, out_size, "%s", bw_table[code]);
+    } else if (code == 10 || code == 15 || code == 20) {
+        snprintf(out, out_size, "%ld MHz", (long)code);
+    }
+}
+
+static void modem_format_nr_bw(const char *field, char *out, size_t out_size)
+{
+    int32_t code = -1;
+    static const uint16_t nr_bw_mhz[] = {
+        5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 200, 400
+    };
+    if (!modem_parse_int_field(field, &code) || code < 0) return;
+    if (code < (int32_t)(sizeof(nr_bw_mhz) / sizeof(nr_bw_mhz[0]))) {
+        snprintf(out, out_size, "%u MHz", (unsigned)nr_bw_mhz[code]);
+    } else if (code >= 20 && code <= 400) {
+        snprintf(out, out_size, "%ld MHz", (long)code);
+    }
+}
+
+static const char *modem_act_to_network_type(int act)
+{
+    switch (act) {
+        case 0: return "GSM";
+        case 1: return "GSM Compact";
+        case 2: return "UTRAN (3G)";
+        case 3: return "EDGE";
+        case 4: return "HSDPA";
+        case 5: return "HSUPA";
+        case 6: return "HSPA";
+        case 7: return "LTE";
+        case 10: return "LTE (5GCN)";
+        case 11: return "NR5G-SA";
+        case 12: return "NG-RAN";
+        case 13: return "NR5G-NSA";
+        default: return NULL;
+    }
+}
+
+int modem_device_init_uart(void)
 {
     int ret = MODEM_OK;
     uint32_t timeout_ms = 0;
-    if (modem_state >= MODEM_STATE_INIT) return MODEM_ERR_INVALID_STATE;
+    if (modem_state == MODEM_STATE_INIT || modem_state == MODEM_STATE_PPP) {
+        return MODEM_ERR_INVALID_STATE;
+    }
+    if (modem_state == MODEM_STATE_LINK_LOST) {
+        modem_device_deinit();
+    }
     
     SCB_InvalidateDCache_by_Addr(MODEM_NET_RECV_BUF_START_PTR, MODEM_NET_RECV_BUF_SIZE * MODEM_NET_RECV_BUF_NUM);
     pwr_manager_release(pwr_manager_get_handle(PWR_CAT1_NAME));
@@ -378,31 +585,70 @@ int modem_device_init(void)
     ret = modem_check_and_set_baud_rate(MODEM_UART_BAUDRATE);
     if (ret != MODEM_OK) goto modem_device_init_failed;
 
+    modem_transport = MODEM_TRANSPORT_UART7;
     modem_state = MODEM_STATE_INIT;
 modem_device_init_failed:
     if (ret != MODEM_OK) {
-        MODEM_LOGE("modem init failed(ret = %d)!", ret);
+        MODEM_LOGE("modem UART init failed(ret = %d)!", ret);
         modem_device_deinit();
     }
     return ret;
 }
 
+int modem_device_init(void)
+{
+    /* USB cellular AT port takes priority over UART7 when enumerated. */
+    if (usbh_quectel_at_is_ready()) {
+        int ret = modem_device_init_usb(1500);
+        if (ret == MODEM_OK) {
+            return MODEM_OK;
+        }
+        MODEM_LOGE("USB AT init failed(ret = %d), falling back to UART7", ret);
+    }
+    return modem_device_init_uart();
+}
+
 int modem_device_deinit(void)
 {
-    modem_device_exit_ppp(1);
-    if (recv_mutex != NULL) xSemaphoreTake(recv_mutex, portMAX_DELAY);
-    if (send_mutex != NULL) xSemaphoreTake(send_mutex, portMAX_DELAY);
+    modem_transport_t was = modem_transport;
+
+    if (modem_state == MODEM_STATE_PPP) {
+        modem_device_exit_ppp(1);
+    }
+
+    modem_usb_rx_stop = 1;
     modem_state = MODEM_STATE_UNINIT;
-    pwr_manager_release(pwr_manager_get_handle(PWR_CAT1_NAME));
+    modem_transport = MODEM_TRANSPORT_NONE;
+
+    if (modem_usb_rx_task_handle != NULL) {
+        uint32_t waited = 0;
+        while (modem_usb_rx_task_handle != NULL && waited < 400) {
+            osDelay(10);
+            waited += 10;
+        }
+        if (modem_usb_rx_task_handle != NULL) {
+            osThreadTerminate(modem_usb_rx_task_handle);
+            modem_usb_rx_task_handle = NULL;
+        }
+    }
+
+    if (recv_mutex != NULL) xSemaphoreTake(recv_mutex, pdMS_TO_TICKS(1000));
+    if (send_mutex != NULL) xSemaphoreTake(send_mutex, pdMS_TO_TICKS(1000));
+
+    if (was == MODEM_TRANSPORT_UART7) {
+        pwr_manager_release(pwr_manager_get_handle(PWR_CAT1_NAME));
+    }
 
     if (modem_rx_task_handle != NULL) {
         osThreadTerminate(modem_rx_task_handle);
         modem_rx_task_handle = NULL;
     }
 
-    HAL_UART_AbortReceive_IT(&huart7);
-    HAL_UART_AbortTransmit_IT(&huart7);
-    HAL_UART_DeInit(&huart7);
+    if (was == MODEM_TRANSPORT_UART7) {
+        HAL_UART_AbortReceive_IT(&huart7);
+        HAL_UART_AbortTransmit_IT(&huart7);
+        HAL_UART_DeInit(&huart7);
+    }
 
     modem_at_deinit(&modem_at_handle);
 
@@ -470,6 +716,10 @@ int modem_device_wait_sim_ready(uint32_t timeout_ms)
         diff_time = (end_time >= start_time) ? (end_time - start_time) : (UINT32_MAX - start_time + end_time);
 
         ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CPIN?\r\n", rsp_bufs, 2, 500);
+        if (ret == MODEM_ERR_HW_NOT_CNT) {
+            modem_device_free_rsp_bufs(rsp_bufs, 2);
+            return MODEM_ERR_HW_NOT_CNT;
+        }
         if (ret == 2) {
             if (strstr(rsp_bufs[0], "READY") != NULL) {
                 modem_device_free_rsp_bufs(rsp_bufs, 2);
@@ -685,69 +935,121 @@ modem_operator_t modem_device_get_operator(void)
     return MODEM_OPERATOR_UNKNOWN;
 }
 
-int modem_device_get_network_status(int *stat, char *tac, char *ci, int *act)
+static int modem_query_reg_cmd(const char *set_cmd, const char *qry_cmd, const char *prefix,
+                               int *stat, char *tac, size_t tac_sz, char *ci, size_t ci_sz, int *act)
 {
-    int ret = MODEM_OK, result = 0;
+    int ret, result = 0;
     char **rsp_bufs = NULL;
-    char *ptr1, *ptr2 = NULL;
+    const char *line = NULL;
+    char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+    char *colon = NULL;
+    char *fields[8] = {0};
+    int nf = 0;
+    int32_t v = 0;
 
-    if (tac != NULL || ci != NULL || act != NULL) {
-        ret = modem_at_cmd_wait_ok(&modem_at_handle, "AT+CEREG=2\r\n", 500);
-        if (ret != MODEM_OK) return ret;
+    if ((tac != NULL || ci != NULL || act != NULL) && set_cmd != NULL) {
+        (void)modem_at_cmd_wait_ok(&modem_at_handle, set_cmd, 400);
     }
-    rsp_bufs = modem_device_malloc_rsp_bufs(2);
+
+    rsp_bufs = modem_device_malloc_rsp_bufs(4);
     if (rsp_bufs == NULL) return MODEM_ERR_MEM;
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CEREG?\r\n", rsp_bufs, 2, 500);
-    if (ret < 0) {
-        modem_device_free_rsp_bufs(rsp_bufs, 2);
-        return ret;
+
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, qry_cmd, rsp_bufs, 4, 500);
+    if (ret <= 0 || !modem_rsp_has_ok(rsp_bufs, ret)) {
+        modem_device_free_rsp_bufs(rsp_bufs, 4);
+        return (ret < 0) ? ret : MODEM_ERR_FAILED;
     }
-    if (ret == 2 && strstr(rsp_bufs[1], "OK") != NULL) {
-        if (strstr(rsp_bufs[0], "+CEREG:") != NULL) {
-            // Get Status
-            ptr1 = strstr(rsp_bufs[0], ",");
-            if (ptr1 != NULL && stat != NULL) {
-                ptr1++;
-                *stat = atoi(ptr1);
+
+    line = modem_find_data_line(rsp_bufs, ret, prefix);
+    if (line != NULL) {
+        colon = strchr(line, ':');
+        if (colon != NULL) {
+            modem_copy_trimmed(line_copy, sizeof(line_copy), colon + 1, 0);
+            nf = modem_split_csv(line_copy, fields, 8);
+            if (nf >= 2 && modem_parse_int_field(fields[1], &v)) {
+                if (stat != NULL) *stat = (int)v;
+                result++;
+            }
+            if (nf >= 3 && tac != NULL && tac_sz > 0 && fields[2][0] != '\0') {
+                modem_copy_trimmed(tac, tac_sz, fields[2], 1);
+                result++;
+            }
+            if (nf >= 4 && ci != NULL && ci_sz > 0 && fields[3][0] != '\0') {
+                modem_copy_trimmed(ci, ci_sz, fields[3], 1);
+                result++;
+            }
+            if (nf >= 5 && act != NULL && modem_parse_int_field(fields[4], &v)) {
+                *act = (int)v;
                 result++;
             }
         }
-        if (strstr(rsp_bufs[0], "+CEREG: 2") != NULL) {
-            do {
-                // Get TAC
-                ptr1 = strstr(rsp_bufs[0], ",\"");
-                if (ptr1 != NULL && tac != NULL) {
-                    ptr1 += 2;
-                    ptr2 = strstr(ptr1, "\",");
-                    if (ptr2 != NULL) {
-                        strncpy(tac, ptr1, ((uint32_t)ptr2 - (uint32_t)ptr1));
-                        result++;
-                    }
-                }
-                // Get CI
-                if (ptr1 == NULL) break;
-                ptr1 = strstr(ptr1, ",\"");
-                if (ptr1 != NULL && ci != NULL) {
-                    ptr1 += 2;
-                    ptr2 = strstr(ptr1, "\",");
-                    if (ptr2 != NULL) {
-                        strncpy(ci, ptr1, ((uint32_t)ptr2 - (uint32_t)ptr1));
-                        result++;
-                    }
-                }
-                // Get ACT
-                if (ptr1 == NULL) break;
-                ptr1 = strstr(ptr1, ",\"");
-                if (ptr1 != NULL && act != NULL) {
-                    ptr1 += 2;
-                    *act = atoi(ptr1);
-                    result++;
-                }
-            } while (0);
+    }
+
+    modem_device_free_rsp_bufs(rsp_bufs, 4);
+    return result;
+}
+
+static int modem_device_get_network_status_ex(int *stat, char *tac, size_t tac_sz, char *ci, size_t ci_sz, int *act)
+{
+    static const struct {
+        const char *set_cmd;
+        const char *qry_cmd;
+        const char *prefix;
+    } reg_cmds[] = {
+        {"AT+C5GREG=2\r\n", "AT+C5GREG?\r\n", "+C5GREG:"}, /* 5G NR-SA */
+        {"AT+CEREG=2\r\n",  "AT+CEREG?\r\n",  "+CEREG:"},  /* 4G LTE / EN-DC */
+        {"AT+CGREG=2\r\n",  "AT+CGREG?\r\n",  "+CGREG:"},  /* 2G/3G PS */
+        {"AT+CREG=2\r\n",   "AT+CREG?\r\n",   "+CREG:"},   /* 2G/3G CS fallback */
+    };
+    int best_res = 0;
+    int best_stat = -1;
+    int best_act = -1;
+    char best_tac[32] = {0};
+    char best_ci[32] = {0};
+
+    for (size_t i = 0; i < sizeof(reg_cmds) / sizeof(reg_cmds[0]); i++) {
+        int cur_stat = -1;
+        int cur_act = -1;
+        char cur_tac[32] = {0};
+        char cur_ci[32] = {0};
+        int r = modem_query_reg_cmd(reg_cmds[i].set_cmd, reg_cmds[i].qry_cmd, reg_cmds[i].prefix,
+                                    &cur_stat,
+                                    tac ? cur_tac : NULL, sizeof(cur_tac),
+                                    ci ? cur_ci : NULL, sizeof(cur_ci),
+                                    act ? &cur_act : NULL);
+        if (r == MODEM_ERR_HW_NOT_CNT) {
+            return r;
+        }
+        if (r >= 1) {
+            if (cur_stat == 1 || cur_stat == 5) {
+                if (stat) *stat = cur_stat;
+                if (tac && tac_sz > 0 && cur_tac[0] != '\0') modem_copy_trimmed(tac, tac_sz, cur_tac, 0);
+                if (ci && ci_sz > 0 && cur_ci[0] != '\0') modem_copy_trimmed(ci, ci_sz, cur_ci, 0);
+                if (act && cur_act >= 0) *act = cur_act;
+                return r;
+            }
+            if (best_res == 0 || (best_stat == 0 && cur_stat == 2)) {
+                best_res = r;
+                best_stat = cur_stat;
+                best_act = cur_act;
+                strncpy(best_tac, cur_tac, sizeof(best_tac) - 1);
+                strncpy(best_ci, cur_ci, sizeof(best_ci) - 1);
+            }
         }
     }
-    modem_device_free_rsp_bufs(rsp_bufs, 2);
-    return result;
+
+    if (best_res >= 1) {
+        if (stat) *stat = best_stat;
+        if (tac && tac_sz > 0 && best_tac[0] != '\0') modem_copy_trimmed(tac, tac_sz, best_tac, 0);
+        if (ci && ci_sz > 0 && best_ci[0] != '\0') modem_copy_trimmed(ci, ci_sz, best_ci, 0);
+        if (act && best_act >= 0) *act = best_act;
+    }
+    return best_res;
+}
+
+int modem_device_get_network_status(int *stat, char *tac, char *ci, int *act)
+{
+    return modem_device_get_network_status_ex(stat, tac, tac ? 32 : 0, ci, ci ? 32 : 0, act);
 }
 
 static int modem_device_activate_network(void)
@@ -850,11 +1152,15 @@ int modem_device_wait_network_ready(uint32_t timeout_ms)
     // Wait for SIM ready
     ret = modem_device_wait_sim_ready(timeout_ms);
     if (ret != MODEM_OK) return ret;
-    // Wait for Network ready
+    // Wait for Network ready (supports 5G SA + 4G LTE + 2G/3G)
     do {
-        osDelay(10);
+        if (modem_state == MODEM_STATE_LINK_LOST || modem_state == MODEM_STATE_UNINIT) {
+            return MODEM_ERR_HW_NOT_CNT;
+        }
+        osDelay(100);
         ret = modem_device_get_network_status(&net_status, NULL, NULL, NULL);
-        if (ret == 1 && (net_status == 1 || net_status == 5)) return MODEM_OK;
+        if (ret == MODEM_ERR_HW_NOT_CNT) return ret;
+        if (ret >= 1 && (net_status == 1 || net_status == 5)) return MODEM_OK;
         end_time = osKernelGetTickCount();
         diff_time = (end_time >= start_time) ? (end_time - start_time) : (UINT32_MAX - start_time + end_time);
     } while (diff_time < timeout_ms);
@@ -863,150 +1169,818 @@ int modem_device_wait_network_ready(uint32_t timeout_ms)
 }
 #endif
 
-int modem_device_check_and_enable_ecm(void)
+int modem_device_get_usbnet_mode(modem_usbnet_mode_t *mode)
 {
-    int ret = MODEM_OK;
+    int ret;
     char **rsp_bufs = NULL;
+    const char *line;
+    const char *comma;
 
-    rsp_bufs = modem_device_malloc_rsp_bufs(2);
+    if (mode == NULL) return MODEM_ERR_INVALID_ARG;
+    *mode = MODEM_USBNET_UNKNOWN;
+    if (!modem_device_is_at_ready()) return MODEM_ERR_INVALID_STATE;
+
+    rsp_bufs = modem_device_malloc_rsp_bufs(4);
     if (rsp_bufs == NULL) return MODEM_ERR_MEM;
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCFG=\"usbnet\"\r\n", rsp_bufs, 2, 500);
-    if (ret == 2 && strstr(rsp_bufs[0], "+QCFG: \"usbnet\",1") != NULL) {
-        modem_device_free_rsp_bufs(rsp_bufs, 2);
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCFG=\"usbnet\"\r\n", rsp_bufs, 4, 500);
+    if (ret >= 1 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        line = modem_find_data_line(rsp_bufs, ret, "+QCFG:");
+        if (line != NULL) {
+            comma = strchr(line, ',');
+            if (comma != NULL) {
+                *mode = (modem_usbnet_mode_t)atoi(comma + 1);
+                modem_device_free_rsp_bufs(rsp_bufs, 4);
+                return MODEM_OK;
+            }
+        }
+    }
+    modem_device_free_rsp_bufs(rsp_bufs, 4);
+    return MODEM_ERR_FAILED;
+}
+
+int modem_device_set_usbnet_mode(modem_usbnet_mode_t mode, uint8_t reboot_if_changed)
+{
+    modem_usbnet_mode_t cur = MODEM_USBNET_UNKNOWN;
+    char cmd[64];
+    int ret;
+
+    if (!modem_device_is_at_ready()) return MODEM_ERR_INVALID_STATE;
+    if (modem_device_get_usbnet_mode(&cur) == MODEM_OK && cur == mode) {
         return MODEM_OK;
     }
-    ret = modem_at_cmd_wait_ok(&modem_at_handle, "AT+QCFG=\"usbnet\",1\r\n", 500);
 
-    modem_device_free_rsp_bufs(rsp_bufs, 2);
+    snprintf(cmd, sizeof(cmd), "AT+QCFG=\"usbnet\",%d\r\n", (int)mode);
+    ret = modem_at_cmd_wait_ok(&modem_at_handle, cmd, 1000);
+    if (ret == MODEM_OK && reboot_if_changed) {
+        (void)modem_at_cmd_wait_ok(&modem_at_handle, "AT+CFUN=1,1\r\n", 1500);
+    }
     return ret;
+}
+
+int modem_device_check_and_enable_ecm(void)
+{
+    return modem_device_set_usbnet_mode(MODEM_USBNET_ECM, 0);
 }
 
 int modem_device_check_and_enable_rndis(void)
 {
-    int ret = MODEM_OK;
-    char **rsp_bufs = NULL;
+    return modem_device_set_usbnet_mode(MODEM_USBNET_RNDIS, 0);
+}
 
-    rsp_bufs = modem_device_malloc_rsp_bufs(2);
+int modem_device_check_and_enable_ncm(void)
+{
+    return modem_device_set_usbnet_mode(MODEM_USBNET_NCM, 0);
+}
+
+typedef enum {
+    MODEM_NETDEVCTL_FMT_UNKNOWN = 0,
+    MODEM_NETDEVCTL_FMT_CID_OP_URC, /* +QNETDEVCTL: (1-8),(0-3),(0,1) — e.g. RG155UC, RG500U, RM500U */
+    MODEM_NETDEVCTL_FMT_OP_CID_URC, /* +QNETDEVCTL: (0,1,3),(1-7),(0,1) — e.g. EC200U, EG915U, EC25, RM520N */
+} modem_netdevctl_fmt_t;
+
+static int modem_netdevctl_detect_fmt(modem_netdevctl_fmt_t *out_fmt)
+{
+    char **rsp_bufs;
+    const char *line;
+    int ret;
+
+    if (out_fmt == NULL) return MODEM_ERR_INVALID_ARG;
+    *out_fmt = MODEM_NETDEVCTL_FMT_UNKNOWN;
+
+    if (!modem_device_is_at_ready()) {
+        return (modem_state == MODEM_STATE_LINK_LOST) ? MODEM_ERR_HW_NOT_CNT : MODEM_ERR_INVALID_STATE;
+    }
+
+    rsp_bufs = modem_device_malloc_rsp_bufs(4);
     if (rsp_bufs == NULL) return MODEM_ERR_MEM;
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCFG=\"usbnet\"\r\n", rsp_bufs, 2, 500);
-    if (ret == 2 && strstr(rsp_bufs[0], "+QCFG: \"usbnet\",3") != NULL) {
-        modem_device_free_rsp_bufs(rsp_bufs, 2);
+
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QNETDEVCTL=?\r\n", rsp_bufs, 4, 1000);
+    if (ret == MODEM_ERR_HW_NOT_CNT) {
+        modem_device_free_rsp_bufs(rsp_bufs, 4);
+        return ret;
+    }
+    if (ret <= 0 || !modem_rsp_has_ok(rsp_bufs, ret)) {
+        modem_device_free_rsp_bufs(rsp_bufs, 4);
+        return MODEM_ERR_NOT_SUPPORT;
+    }
+
+    line = modem_find_data_line(rsp_bufs, ret, "+QNETDEVCTL:");
+    if (line != NULL) {
+        const char *p = strchr(line, '(');
+        if (p != NULL) {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '1') {
+                *out_fmt = MODEM_NETDEVCTL_FMT_CID_OP_URC;
+            } else if (*p == '0') {
+                *out_fmt = MODEM_NETDEVCTL_FMT_OP_CID_URC;
+            }
+        }
+    }
+
+    modem_device_free_rsp_bufs(rsp_bufs, 4);
+    return (*out_fmt != MODEM_NETDEVCTL_FMT_UNKNOWN) ? MODEM_OK : MODEM_ERR_NOT_SUPPORT;
+}
+
+static int modem_netdevctl_query_internal(int cid, modem_netdevctl_fmt_t fmt, int *out_op, int *out_connected)
+{
+    char **rsp_bufs;
+    int ret;
+    int found = 0;
+    int op = -1;
+    int connected = 0;
+
+    if (cid < 1 || cid > 16) cid = 1;
+    rsp_bufs = modem_device_malloc_rsp_bufs(12);
+    if (rsp_bufs == NULL) return MODEM_ERR_MEM;
+
+    ret = modem_at_cmd_wait_final(&modem_at_handle, "AT+QNETDEVCTL?\r\n", rsp_bufs, 12, 1500);
+    if (ret == MODEM_ERR_HW_NOT_CNT) {
+        modem_device_free_rsp_bufs(rsp_bufs, 12);
+        return ret;
+    }
+    if (ret <= 0 || !modem_rsp_has_ok(rsp_bufs, ret)) {
+        modem_device_free_rsp_bufs(rsp_bufs, 12);
+        return MODEM_ERR_FAILED;
+    }
+
+    for (int i = 0; i < ret; i++) {
+        const char *colon;
+        char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+        char *f[6] = {0};
+        int nf;
+        int32_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+
+        if (rsp_bufs[i] == NULL || strstr(rsp_bufs[i], "+QNETDEVCTL:") == NULL) {
+            continue;
+        }
+        colon = strchr(rsp_bufs[i], ':');
+        if (colon == NULL) continue;
+        modem_copy_trimmed(line_copy, sizeof(line_copy), colon + 1, 0);
+        nf = modem_split_csv(line_copy, f, 6);
+        if (nf < 2) continue;
+        if (!modem_parse_int_field(f[0], &v0) || !modem_parse_int_field(f[1], &v1)) continue;
+        if (nf >= 3) (void)modem_parse_int_field(f[2], &v2);
+        if (nf >= 4) (void)modem_parse_int_field(f[3], &v3);
+
+        if (fmt == MODEM_NETDEVCTL_FMT_CID_OP_URC) {
+            /* Format: +QNETDEVCTL: <cid>,<op>,<state_or_urc> */
+            if ((int)v0 == cid) {
+                op = (int)v1;
+                connected = (nf >= 3 && v2 != 0) ? 1 : 0;
+                found = 1;
+                break;
+            }
+        } else {
+            /* Format: +QNETDEVCTL: <op>,<cid>,<urc>[,<state>] */
+            if ((int)v1 == cid || !found) {
+                op = (int)v0;
+                if (nf >= 4) {
+                    connected = (v3 != 0) ? 1 : 0;
+                } else {
+                    connected = (op == 1 || op == 3) ? 1 : 0;
+                }
+                found = 1;
+                if ((int)v1 == cid) break;
+            }
+        }
+    }
+
+    modem_device_free_rsp_bufs(rsp_bufs, 12);
+    if (!found) {
+        op = 0;
+        connected = 0;
+    }
+    if (out_op != NULL) *out_op = op;
+    if (out_connected != NULL) *out_connected = connected;
+    return MODEM_OK;
+}
+
+int modem_device_get_netdev_autodial(int cid, int *autodial_enabled, int *connected)
+{
+    modem_netdevctl_fmt_t fmt = MODEM_NETDEVCTL_FMT_UNKNOWN;
+    int op = 0;
+    int conn = 0;
+    int ret;
+
+    if (cid < 1 || cid > 16) cid = 1;
+    ret = modem_netdevctl_detect_fmt(&fmt);
+    if (ret != MODEM_OK) return ret;
+
+    ret = modem_netdevctl_query_internal(cid, fmt, &op, &conn);
+    if (ret != MODEM_OK) return ret;
+
+    if (autodial_enabled != NULL) *autodial_enabled = (op == 3) ? 1 : 0;
+    if (connected != NULL) *connected = conn;
+    return MODEM_OK;
+}
+
+int modem_device_ensure_netdev_autodial(int cid)
+{
+    modem_netdevctl_fmt_t fmt = MODEM_NETDEVCTL_FMT_UNKNOWN;
+    char cmd[48];
+    int op = 0;
+    int conn = 0;
+    int ret;
+
+    if (cid < 1 || cid > 16) cid = 1;
+    ret = modem_netdevctl_detect_fmt(&fmt);
+    if (ret != MODEM_OK) {
+        return ret;
+    }
+
+    ret = modem_netdevctl_query_internal(cid, fmt, &op, &conn);
+    if (ret != MODEM_OK) {
+        return ret;
+    }
+
+    if (op == 3) {
+        MODEM_LOGD("QNETDEVCTL cid=%d auto-dial already enabled (state=%d, fmt=%d)", cid, conn, (int)fmt);
         return MODEM_OK;
     }
-    ret = modem_at_cmd_wait_ok(&modem_at_handle, "AT+QCFG=\"usbnet\",3\r\n", 500);
 
-    modem_device_free_rsp_bufs(rsp_bufs, 2);
+    if (fmt == MODEM_NETDEVCTL_FMT_CID_OP_URC) {
+        snprintf(cmd, sizeof(cmd), "AT+QNETDEVCTL=%d,3,1\r\n", cid);
+    } else {
+        snprintf(cmd, sizeof(cmd), "AT+QNETDEVCTL=3,%d,1\r\n", cid);
+    }
+    printf("[modem] QNETDEVCTL cid=%d (op=%d, state=%d) -> enabling auto-dial: %s", cid, op, conn, cmd);
+    ret = modem_at_cmd_wait_ok(&modem_at_handle, cmd, 5000);
+    if (ret != MODEM_OK) {
+        MODEM_LOGE("Enable QNETDEVCTL auto-dial failed (ret=%d)!", ret);
+    }
     return ret;
+}
+
+void usbh_quectel_at_run(void *priv)
+{
+    (void)priv;
+    if (s_modem_event_cb != NULL) {
+        s_modem_event_cb(MODEM_EVENT_USB_CONNECTED);
+    }
+}
+
+void usbh_quectel_at_stop(void *priv)
+{
+    (void)priv;
+    if (modem_transport == MODEM_TRANSPORT_USB_AT && modem_state == MODEM_STATE_INIT) {
+        modem_state = MODEM_STATE_LINK_LOST;
+        printf("[modem] USB AT port disconnected -> LINK_LOST\r\n");
+    }
+    if (s_modem_event_cb != NULL) {
+        s_modem_event_cb(MODEM_EVENT_USB_DISCONNECTED);
+    }
+}
+
+static int modem_net_usb_send(const uint8_t *p_data, uint16_t len, uint32_t timeout)
+{
+    int ret;
+
+    if (modem_state == MODEM_STATE_LINK_LOST || !usbh_quectel_at_is_ready()) {
+        return MODEM_ERR_HW_NOT_CNT;
+    }
+    if (send_mutex == NULL || xSemaphoreTake(send_mutex, pdMS_TO_TICKS(timeout)) == pdFALSE) {
+        return 0;
+    }
+    ret = usbh_quectel_at_write(p_data, len, timeout);
+    xSemaphoreGive(send_mutex);
+    if (ret < 0) {
+        MODEM_LOGE("USB AT send failed(err = %d)!", ret);
+        if (ret == -USB_ERR_NOTCONN || ret == -USB_ERR_NODEV || ret == -USB_ERR_SHUTDOWN) {
+            if (modem_state == MODEM_STATE_INIT) {
+                modem_state = MODEM_STATE_LINK_LOST;
+            }
+            return MODEM_ERR_HW_NOT_CNT;
+        }
+        return -1;
+    }
+    return ret;
+}
+
+static void modem_usb_rx_task(void *argument)
+{
+    uint8_t buf[512];
+    (void)argument;
+
+    while (!modem_usb_rx_stop && modem_state != MODEM_STATE_UNINIT) {
+        if (!usbh_quectel_at_is_ready()) {
+            if (modem_state == MODEM_STATE_INIT) {
+                modem_state = MODEM_STATE_LINK_LOST;
+            }
+            osDelay(100);
+            continue;
+        }
+        int n = usbh_quectel_at_read(buf, sizeof(buf), 200);
+        if (modem_usb_rx_stop || modem_state == MODEM_STATE_UNINIT) {
+            break;
+        }
+        if (n > 0) {
+            if (recv_mutex != NULL && xSemaphoreTake(recv_mutex, pdMS_TO_TICKS(500)) == pdPASS) {
+                if (ppp_recv_callback != NULL) {
+                    (void)ppp_recv_callback(buf, (uint16_t)n);
+                } else {
+                    (void)modem_at_rx_deal_handler(&modem_at_handle, buf, (uint16_t)n, MODULE_DEAL_MAX_TIME_MS);
+                }
+                xSemaphoreGive(recv_mutex);
+            }
+        } else if (n < 0) {
+            /* NOTCONN/SHUTDOWN return immediately from submit — without a
+             * backoff this task would busy-loop and starve wdg. */
+            if (n == -USB_ERR_NOTCONN || n == -USB_ERR_NODEV ||
+                n == -USB_ERR_SHUTDOWN) {
+                if (modem_state == MODEM_STATE_INIT) {
+                    modem_state = MODEM_STATE_LINK_LOST;
+                }
+                osDelay(200);
+            } else if (n != -USB_ERR_TIMEOUT) {
+                osDelay(20);
+            }
+        } else {
+            /* n==0: NAK/empty mapped to 0 — must yield. */
+            osDelay(10);
+        }
+    }
+    modem_usb_rx_task_handle = NULL;
+    osThreadExit();
+}
+
+int modem_device_init_usb(uint32_t ready_timeout_ms)
+{
+    int ret = MODEM_OK;
+    uint32_t waited = 0;
+    uint8_t is_ate1 = 0;
+
+    if (modem_state == MODEM_STATE_INIT &&
+        modem_transport == MODEM_TRANSPORT_USB_AT &&
+        usbh_quectel_at_is_ready()) {
+        return MODEM_OK;
+    }
+    if (modem_state == MODEM_STATE_LINK_LOST ||
+        (modem_state == MODEM_STATE_INIT && modem_transport == MODEM_TRANSPORT_USB_AT)) {
+        modem_device_deinit();
+    } else if (modem_state >= MODEM_STATE_INIT) {
+        return MODEM_ERR_INVALID_STATE;
+    }
+
+    if (ready_timeout_ms == 0) ready_timeout_ms = 15000;
+    while (!usbh_quectel_at_is_ready()) {
+        if (waited >= ready_timeout_ms) {
+            MODEM_LOGE("USB AT port not ready (/dev/quectel_at)");
+            return MODEM_ERR_HW_NOT_CNT;
+        }
+        osDelay(50);
+        waited += 50;
+    }
+
+    if (usbh_quectel_at_auto_select() != 0) {
+        MODEM_LOGE("USB AT auto-select failed (no candidate answered OK)");
+        return MODEM_ERR_HW_NOT_CNT;
+    }
+
+    ret = modem_at_init(&modem_at_handle, modem_net_usb_send);
+    if (ret != MODEM_OK) goto modem_device_init_usb_failed;
+
+    recv_mutex = xSemaphoreCreateMutex();
+    if (recv_mutex == NULL) {
+        ret = MODEM_ERR_MEM;
+        goto modem_device_init_usb_failed;
+    }
+    send_mutex = xSemaphoreCreateMutex();
+    if (send_mutex == NULL) {
+        ret = MODEM_ERR_MEM;
+        goto modem_device_init_usb_failed;
+    }
+
+    modem_usb_rx_stop = 0;
+    modem_transport = MODEM_TRANSPORT_USB_AT;
+    modem_state = MODEM_STATE_INIT;
+
+    static const osThreadAttr_t usb_rx_attr = {
+        .name = "modemUsbRx",
+        .priority = MODEM_RX_TASK_PRIORITY,
+        .stack_size = 4096,
+    };
+    modem_usb_rx_task_handle = osThreadNew(modem_usb_rx_task, NULL, &usb_rx_attr);
+    if (modem_usb_rx_task_handle == NULL) {
+        ret = MODEM_ERR_MEM;
+        goto modem_device_init_usb_failed;
+    }
+
+    /* After USB re-enum the AT bulk pipe often needs a couple of tries. */
+    {
+        int attempt;
+        ret = MODEM_ERR_FAILED;
+        for (attempt = 0; attempt < 3; attempt++) {
+            if (!usbh_quectel_at_is_ready()) {
+                ret = MODEM_ERR_HW_NOT_CNT;
+                break;
+            }
+            if (attempt > 0) {
+                osDelay(400);
+            }
+            ret = modem_at_test(&modem_at_handle, &is_ate1, 1500);
+            if (ret == MODEM_OK) {
+                break;
+            }
+            MODEM_LOGE("USB AT test failed(ret = %d) try %d/3", ret, attempt + 1);
+        }
+        if (ret != MODEM_OK) {
+            goto modem_device_init_usb_failed;
+        }
+    }
+    /* Always enable echo filtering BEFORE sending ATE0, and use stop-on-final
+     * wait (works whether modem booted with ATE1 or ATE0), then drain pipe. */
+    (void)is_ate1;
+    modem_at_set_echo_filter(&modem_at_handle, 1);
+    {
+        char sync_rsp[4][MODEM_AT_RSP_LEN_MAXIMUM];
+        char *sync_ptrs[4] = { sync_rsp[0], sync_rsp[1], sync_rsp[2], sync_rsp[3] };
+        (void)modem_at_cmd_wait_rsp(&modem_at_handle, "ATE0\r\n", sync_ptrs, 4, 1000);
+        osDelay(150);
+        (void)modem_at_cmd_wait_rsp(&modem_at_handle, "AT\r\n", sync_ptrs, 4, 500);
+    }
+    {
+        uint16_t vid = 0, pid = 0;
+        (void)usbh_quectel_at_get_vid_pid(&vid, &pid);
+        printf("[modem] USB AT ready (VID=%04x PID=%04x intf=%u)\r\n",
+               vid, pid, (unsigned)usbh_quectel_at_get_intf());
+    }
+    return MODEM_OK;
+
+modem_device_init_usb_failed:
+    modem_device_deinit();
+    return ret;
+}
+
+static void modem_parse_qeng_servingcell(char **rsp_bufs, int count, modem_info_t *info)
+{
+    int32_t v = 0;
+
+    for (int i = 0; i < count; i++) {
+        const char *p;
+        char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+        char *f[20] = {0};
+        int nf;
+
+        if (rsp_bufs[i] == NULL) continue;
+        p = strstr(rsp_bufs[i], "+QENG:");
+        if (p == NULL) continue;
+
+        modem_copy_trimmed(line_copy, sizeof(line_copy), p + 6, 0);
+        nf = modem_split_csv(line_copy, f, 20);
+        if (nf < 3) continue;
+
+        if (strcmp(f[0], "servingcell") == 0) {
+            if (strcmp(f[2], "LTE") == 0 && nf >= 15) {
+                if (strcmp(f[3], "FDD") == 0 || strcmp(f[3], "TDD") == 0) {
+                    modem_copy_trimmed(info->duplex_mode, sizeof(info->duplex_mode), f[3], 0);
+                } else if (strcmp(f[3], "0") == 0) {
+                    snprintf(info->duplex_mode, sizeof(info->duplex_mode), "FDD");
+                } else if (strcmp(f[3], "1") == 0) {
+                    snprintf(info->duplex_mode, sizeof(info->duplex_mode), "TDD");
+                }
+                if (strcmp(info->network_type, "-") == 0) {
+                    if (strcmp(info->duplex_mode, "-") != 0) {
+                        snprintf(info->network_type, sizeof(info->network_type), "%s LTE", info->duplex_mode);
+                    } else {
+                        snprintf(info->network_type, sizeof(info->network_type), "LTE");
+                    }
+                }
+                if (strcmp(info->cell_id, "-") == 0 && f[6][0] != '\0' && strcmp(f[6], "-") != 0) {
+                    modem_copy_trimmed(info->cell_id, sizeof(info->cell_id), f[6], 0);
+                }
+                if (modem_parse_int_field(f[7], &v) && v >= 0) info->pci = v;
+                if (info->arfcn < 0 && modem_parse_int_field(f[8], &v) && v >= 0) info->arfcn = v;
+                if (strcmp(info->band, "-") == 0 && f[9][0] != '\0' && strcmp(f[9], "-") != 0) {
+                    snprintf(info->band, sizeof(info->band), "LTE BAND %s", f[9]);
+                }
+                if (nf > 11) modem_format_lte_bw(f[11], info->bandwidth, sizeof(info->bandwidth));
+                if (nf > 12 && strcmp(info->lac, "-") == 0 && f[12][0] != '\0' && strcmp(f[12], "-") != 0) {
+                    modem_copy_trimmed(info->lac, sizeof(info->lac), f[12], 0);
+                }
+                if (nf > 13 && modem_parse_int_field(f[13], &v) && v >= -160 && v <= -20) info->rsrp = v;
+                if (nf > 14 && modem_parse_int_field(f[14], &v) && v >= -45 && v <= 10) info->rsrq = v;
+                if (nf > 15 && modem_parse_int_field(f[15], &v) && v >= -140 && v <= -10) {
+                    if (info->rssi == -113) info->rssi = v;
+                }
+                if (nf > 16 && modem_parse_int_field(f[16], &v)) {
+                    if (v >= 41 && v <= 250) v = (v / 5) - 20;
+                    if (v >= -30 && v <= 50) info->sinr = v;
+                }
+            } else if ((strcmp(f[2], "NR5G-SA") == 0 || strcmp(f[2], "NR5G") == 0) && nf >= 13) {
+                if (strcmp(f[3], "FDD") == 0 || strcmp(f[3], "TDD") == 0) {
+                    modem_copy_trimmed(info->duplex_mode, sizeof(info->duplex_mode), f[3], 0);
+                }
+                if (strcmp(info->network_type, "-") == 0) {
+                    snprintf(info->network_type, sizeof(info->network_type), "NR5G-SA");
+                }
+                if (strcmp(info->cell_id, "-") == 0 && f[6][0] != '\0' && strcmp(f[6], "-") != 0) {
+                    modem_copy_trimmed(info->cell_id, sizeof(info->cell_id), f[6], 0);
+                }
+                if (modem_parse_int_field(f[7], &v) && v >= 0) info->pci = v;
+                if (strcmp(info->lac, "-") == 0 && f[8][0] != '\0' && strcmp(f[8], "-") != 0) {
+                    modem_copy_trimmed(info->lac, sizeof(info->lac), f[8], 0);
+                }
+                if (info->arfcn < 0 && modem_parse_int_field(f[9], &v) && v >= 0) info->arfcn = v;
+                if (strcmp(info->band, "-") == 0 && f[10][0] != '\0' && strcmp(f[10], "-") != 0) {
+                    snprintf(info->band, sizeof(info->band), "NR5G BAND %s", f[10]);
+                }
+                modem_format_nr_bw(f[11], info->bandwidth, sizeof(info->bandwidth));
+                if (modem_parse_int_field(f[12], &v) && v >= -160 && v <= -20) {
+                    info->rsrp = v;
+                    if (nf > 13 && modem_parse_int_field(f[13], &v) && v >= -45 && v <= 10) info->rsrq = v;
+                    if (nf > 14 && modem_parse_int_field(f[14], &v) && v >= -30 && v <= 50) info->sinr = v;
+                }
+            }
+        } else if (strcmp(f[0], "LTE") == 0 && nf >= 14) {
+            /* NR5G-NSA LTE anchor line */
+            if (strcmp(f[1], "FDD") == 0 || strcmp(f[1], "TDD") == 0) {
+                modem_copy_trimmed(info->duplex_mode, sizeof(info->duplex_mode), f[1], 0);
+            }
+            if (strcmp(info->cell_id, "-") == 0 && f[4][0] != '\0' && strcmp(f[4], "-") != 0) {
+                modem_copy_trimmed(info->cell_id, sizeof(info->cell_id), f[4], 0);
+            }
+            if (info->pci < 0 && modem_parse_int_field(f[5], &v) && v >= 0) info->pci = v;
+            if (info->arfcn < 0 && modem_parse_int_field(f[6], &v) && v >= 0) info->arfcn = v;
+            if (strcmp(info->band, "-") == 0 && f[7][0] != '\0' && strcmp(f[7], "-") != 0) {
+                snprintf(info->band, sizeof(info->band), "LTE BAND %s", f[7]);
+            }
+            if (strcmp(info->bandwidth, "-") == 0) modem_format_lte_bw(f[9], info->bandwidth, sizeof(info->bandwidth));
+            if (strcmp(info->lac, "-") == 0 && f[10][0] != '\0' && strcmp(f[10], "-") != 0) {
+                modem_copy_trimmed(info->lac, sizeof(info->lac), f[10], 0);
+            }
+            if (info->rsrp == MODEM_RF_VALUE_INVALID && modem_parse_int_field(f[11], &v) && v >= -160 && v <= -20) info->rsrp = v;
+            if (info->rsrq == MODEM_RF_VALUE_INVALID && modem_parse_int_field(f[12], &v) && v >= -45 && v <= 10) info->rsrq = v;
+            if (info->rssi == -113 && modem_parse_int_field(f[13], &v) && v >= -140 && v <= -10) info->rssi = v;
+            if (nf > 14 && info->sinr == MODEM_RF_VALUE_INVALID && modem_parse_int_field(f[14], &v)) {
+                if (v >= 41 && v <= 250) v = (v / 5) - 20;
+                if (v >= -30 && v <= 50) info->sinr = v;
+            }
+        } else if (strcmp(f[0], "NR5G-NSA") == 0 && nf >= 9) {
+            /* NR5G-NSA secondary NR carrier line */
+            snprintf(info->network_type, sizeof(info->network_type), "NR5G-NSA");
+            if (modem_parse_int_field(f[3], &v) && v >= 0) info->pci = v;
+            if (modem_parse_int_field(f[4], &v) && v >= -160 && v <= -20) info->rsrp = v;
+            if (modem_parse_int_field(f[5], &v) && v >= -30 && v <= 50) info->sinr = v;
+            if (modem_parse_int_field(f[6], &v) && v >= -45 && v <= 10) info->rsrq = v;
+            if (modem_parse_int_field(f[7], &v) && v >= 0) info->arfcn = v;
+            if (f[8][0] != '\0' && strcmp(f[8], "-") != 0) {
+                snprintf(info->band, sizeof(info->band), "NR5G BAND %s", f[8]);
+            }
+            if (nf > 9) modem_format_nr_bw(f[9], info->bandwidth, sizeof(info->bandwidth));
+        }
+    }
+}
+
+static void modem_parse_qcsq(const char *line, modem_info_t *info)
+{
+    const char *p = strstr(line, "+QCSQ:");
+    char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+    char *f[8] = {0};
+    int nf;
+    int32_t v = 0;
+
+    if (p == NULL) return;
+    modem_copy_trimmed(line_copy, sizeof(line_copy), p + 6, 0);
+    nf = modem_split_csv(line_copy, f, 8);
+    if (nf < 2) return;
+
+    if (strcmp(f[0], "NR5G-SA") == 0 || strcmp(f[0], "NR5G") == 0) {
+        if (info->rsrp == MODEM_RF_VALUE_INVALID && nf >= 2 && modem_parse_int_field(f[1], &v) && v >= -160 && v <= -20) {
+            info->rsrp = v;
+        }
+        if (info->rsrp != MODEM_RF_VALUE_INVALID) {
+            if (info->sinr == MODEM_RF_VALUE_INVALID && nf >= 3 && modem_parse_int_field(f[2], &v) && v >= -30 && v <= 50) {
+                info->sinr = v;
+            }
+            if (info->rsrq == MODEM_RF_VALUE_INVALID && nf >= 4 && modem_parse_int_field(f[3], &v) && v >= -45 && v <= 10) {
+                info->rsrq = v;
+            }
+        }
+        if (info->rssi == -113 && nf >= 5 && modem_parse_int_field(f[4], &v) && v >= -140 && v <= -10) {
+            info->rssi = v;
+        }
+    } else if (strcmp(f[0], "LTE") == 0 || strcmp(f[0], "eMTC") == 0 || strcmp(f[0], "NBIoT") == 0) {
+        if (info->rssi == -113 && nf >= 2 && modem_parse_int_field(f[1], &v) && v >= -140 && v <= -10) {
+            info->rssi = v;
+        }
+        if (info->rsrp == MODEM_RF_VALUE_INVALID && nf >= 3 && modem_parse_int_field(f[2], &v) && v >= -160 && v <= -20) {
+            info->rsrp = v;
+        }
+        if (info->sinr == MODEM_RF_VALUE_INVALID && nf >= 4 && modem_parse_int_field(f[3], &v)) {
+            if (v >= 41 && v <= 250) v = (v / 5) - 20;
+            if (v >= -30 && v <= 50) info->sinr = v;
+        }
+        if (info->rsrq == MODEM_RF_VALUE_INVALID && nf >= 5 && modem_parse_int_field(f[4], &v) && v >= -45 && v <= 10) {
+            info->rsrq = v;
+        }
+    } else if (strcmp(f[0], "WCDMA") == 0 || strcmp(f[0], "GSM") == 0) {
+        if (info->rssi == -113 && nf >= 2 && modem_parse_int_field(f[1], &v) && v >= -140 && v <= -10) {
+            info->rssi = v;
+        }
+    }
 }
 
 int modem_device_get_info(modem_info_t *info, uint8_t is_update_all)
 {
     char **rsp_bufs = NULL;
-    char *value_ptr = NULL, *value_ptr2 = NULL;
-    int csq = 0, ber = 0, dBm = 0;
-    int ret = MODEM_OK, net_status = 0;
-    if (info == NULL) return MODEM_ERR_INVALID_ARG;
-    if (modem_state != MODEM_STATE_INIT) return MODEM_ERR_INVALID_STATE;
+    const char *line = NULL;
+    char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+    char *fields[8] = {0};
+    int csq = 99, ber = 99, dBm = -113;
+    int ret = MODEM_OK, net_status = -1, cops_act = -1, reg_act = -1;
+    uint8_t need_static = is_update_all;
 
-    rsp_bufs = modem_device_malloc_rsp_bufs(2);
+    if (info == NULL) return MODEM_ERR_INVALID_ARG;
+    if (!modem_device_is_at_ready()) {
+        return (modem_state == MODEM_STATE_LINK_LOST) ? MODEM_ERR_HW_NOT_CNT : MODEM_ERR_INVALID_STATE;
+    }
+
+    if (info->model_name[0] == '\0' || strcmp(info->model_name, "-") == 0 ||
+        info->manufacturer[0] == '\0' || strcmp(info->manufacturer, "-") == 0) {
+        need_static = 1;
+    }
+
+    rsp_bufs = modem_device_malloc_rsp_bufs(8);
     if (rsp_bufs == NULL) return MODEM_ERR_MEM;
-    if (is_update_all) {
-        // Get Model Name, IMEI, Version
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGMM\r\n", rsp_bufs, 2, 500);
-        if (ret == 2) {
-            ret = MODEM_OK;
-            if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-            else strncpy(info->model_name, rsp_bufs[0], sizeof(info->model_name) - 1);
+
+    /* Set transport default if not already specialized by netif layer */
+    if (info->transport[0] == '\0' || strcmp(info->transport, "-") == 0) {
+        snprintf(info->transport, sizeof(info->transport), "%s",
+                 (modem_transport == MODEM_TRANSPORT_USB_AT) ? "USB" : "UART");
+    }
+
+    if (need_static) {
+        /* Manufacturer (AT+CGMI) */
+        snprintf(info->manufacturer, sizeof(info->manufacturer), "-");
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGMI\r\n", rsp_bufs, 4, 500);
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, NULL);
+            if (line != NULL) {
+                modem_strip_prefix_copy(info->manufacturer, sizeof(info->manufacturer), line, "+CGMI:");
+            }
         }
-        if (ret != MODEM_OK) {
-            strncpy(info->model_name, "-", sizeof(info->model_name) - 1);
+
+        /* Model Name (AT+CGMM) */
+        snprintf(info->model_name, sizeof(info->model_name), "-");
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGMM\r\n", rsp_bufs, 4, 500);
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, NULL);
+            if (line != NULL) {
+                modem_strip_prefix_copy(info->model_name, sizeof(info->model_name), line, "+CGMM:");
+            }
+        } else {
             MODEM_LOGE("Get Model Name failed(ret = %d)!", ret);
         }
-        
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+GSN\r\n", rsp_bufs, 2, 500);
-        if (ret == 2) {
-            ret = MODEM_OK;
-            if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-            else strncpy(info->imei, rsp_bufs[0], sizeof(info->imei) - 1);
+
+        /* IMEI (AT+GSN, fallback AT+CGSN) */
+        snprintf(info->imei, sizeof(info->imei), "-");
+        for (int imei_try = 0; imei_try < 2; imei_try++) {
+            const char *imei_cmd = (imei_try == 0) ? "AT+GSN\r\n" : "AT+CGSN\r\n";
+            ret = modem_at_cmd_wait_rsp(&modem_at_handle, imei_cmd, rsp_bufs, 4, 500);
+            if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+                line = modem_find_data_line(rsp_bufs, ret, NULL);
+                if (line != NULL) {
+                    char cand[32] = {0};
+                    if (strncmp(line, "+GSN:", 5) == 0) {
+                        modem_strip_prefix_copy(cand, sizeof(cand), line, "+GSN:");
+                    } else {
+                        modem_strip_prefix_copy(cand, sizeof(cand), line, "+CGSN:");
+                    }
+                    size_t clen = strlen(cand);
+                    int all_digits = (clen >= 14 && clen <= 17);
+                    for (size_t k = 0; k < clen && all_digits; k++) {
+                        if (cand[k] < '0' || cand[k] > '9') all_digits = 0;
+                    }
+                    if (all_digits) {
+                        snprintf(info->imei, sizeof(info->imei), "%s", cand);
+                        break;
+                    }
+                }
+            }
         }
-        if (ret != MODEM_OK) {
-            strncpy(info->imei, "-", sizeof(info->imei) - 1);
+        if (strcmp(info->imei, "-") == 0) {
             MODEM_LOGE("Get IMEI failed(ret = %d)!", ret);
         }
 
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGMR\r\n", rsp_bufs, 2, 500);
-        if (ret == 2) {
-            ret = MODEM_OK;
-            if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-            else strncpy(info->version, rsp_bufs[0], sizeof(info->version) - 1);
+        /* Firmware Version (AT+CGMR, fallback AT+QGMR) */
+        snprintf(info->version, sizeof(info->version), "-");
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGMR\r\n", rsp_bufs, 4, 500);
+        if (ret <= 0 || !modem_rsp_has_ok(rsp_bufs, ret)) {
+            ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QGMR\r\n", rsp_bufs, 4, 500);
         }
-        if (ret != MODEM_OK) {
-            strncpy(info->version, "-", sizeof(info->version) - 1);
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, NULL);
+            if (line != NULL) {
+                if (strncmp(line, "+CGMR:", 6) == 0) {
+                    modem_strip_prefix_copy(info->version, sizeof(info->version), line, "+CGMR:");
+                } else if (strncmp(line, "+QGMR:", 6) == 0) {
+                    modem_strip_prefix_copy(info->version, sizeof(info->version), line, "+QGMR:");
+                } else if (strncmp(line, "Revision:", 9) == 0) {
+                    modem_strip_prefix_copy(info->version, sizeof(info->version), line, "Revision:");
+                } else {
+                    modem_copy_trimmed(info->version, sizeof(info->version), line, 1);
+                }
+            }
+        } else {
             MODEM_LOGE("Get Version failed(ret = %d)!", ret);
         }
     }
 
-    // Get SIM Status, IMSI, ICCID, PLMN ID
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CPIN?\r\n", rsp_bufs, 2, 500);
-    if (ret == 1 && strstr(rsp_bufs[0], "+CME ERROR") != NULL) {
-        sscanf(rsp_bufs[0], "+CME ERROR: %d", &ret);
-        if (ret == 10) {
-            strncpy(info->sim_status, "No SIM Card", sizeof(info->sim_status) - 1);
-        } else {
-            strncpy(info->sim_status, rsp_bufs[0], sizeof(info->sim_status) - 1);
-        }
-    } else if (ret == 2) {
-        if (strstr(rsp_bufs[1], "OK") == NULL) {
-            modem_device_free_rsp_bufs(rsp_bufs, 2);
-            return MODEM_ERR_FAILED;
-        }
-        value_ptr = strstr(rsp_bufs[0], "+CPIN:");
-        if (value_ptr == NULL) {
-            modem_device_free_rsp_bufs(rsp_bufs, 2);
-            return MODEM_ERR_FAILED;
-        }
-        strncpy(info->sim_status, value_ptr + strlen("+CPIN:"), sizeof(info->sim_status) - 1);
-    } else strncpy(info->sim_status, "Unknown", sizeof(info->sim_status) - 1);
+    /* Reset dynamic fields to clean defaults before querying */
+    snprintf(info->sim_status, sizeof(info->sim_status), "Unknown");
+    snprintf(info->imsi, sizeof(info->imsi), "-");
+    snprintf(info->iccid, sizeof(info->iccid), "-");
+    snprintf(info->plmn_id, sizeof(info->plmn_id), "-");
+    snprintf(info->operator, sizeof(info->operator), "-");
+    snprintf(info->network_type, sizeof(info->network_type), "-");
+    snprintf(info->band, sizeof(info->band), "-");
+    snprintf(info->duplex_mode, sizeof(info->duplex_mode), "-");
+    snprintf(info->bandwidth, sizeof(info->bandwidth), "-");
+    snprintf(info->lac, sizeof(info->lac), "-");
+    snprintf(info->cell_id, sizeof(info->cell_id), "-");
+    snprintf(info->registration_status, sizeof(info->registration_status), "Unknown");
+    info->arfcn = -1;
+    info->pci = -1;
+    info->rsrp = MODEM_RF_VALUE_INVALID;
+    info->rsrq = MODEM_RF_VALUE_INVALID;
+    info->sinr = MODEM_RF_VALUE_INVALID;
+    info->csq_value = 99;
+    info->ber_value = 99;
+    info->rssi = -113;
+    info->csq_level = 0;
 
-    if (strstr(info->sim_status, "READY") != NULL) {
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CIMI\r\n", rsp_bufs, 2, 2000);
-        if (ret == 2) {
-            ret = MODEM_OK;
-            if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-            else strncpy(info->imsi, rsp_bufs[0], sizeof(info->imsi) - 1);
+    /* SIM Status (AT+CPIN?) */
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CPIN?\r\n", rsp_bufs, 4, 500);
+    if (ret == MODEM_ERR_HW_NOT_CNT) {
+        modem_device_free_rsp_bufs(rsp_bufs, 8);
+        return MODEM_ERR_HW_NOT_CNT;
+    }
+    if (ret >= 1 && strstr(rsp_bufs[0], "+CME ERROR") != NULL) {
+        int cme_err = 0;
+        if (sscanf(rsp_bufs[0], "+CME ERROR: %d", &cme_err) == 1 && cme_err == 10) {
+            snprintf(info->sim_status, sizeof(info->sim_status), "No SIM Card");
+        } else {
+            modem_copy_trimmed(info->sim_status, sizeof(info->sim_status), rsp_bufs[0], 0);
         }
-        if (ret != MODEM_OK) {
-            strncpy(info->imsi, "-", sizeof(info->imsi) - 1);
+    } else if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        line = modem_find_data_line(rsp_bufs, ret, "+CPIN:");
+        if (line != NULL) {
+            modem_strip_prefix_copy(info->sim_status, sizeof(info->sim_status), line, "+CPIN:");
+        }
+    }
+
+    /* IMSI & ICCID when SIM is READY */
+    if (strstr(info->sim_status, "READY") != NULL) {
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CIMI\r\n", rsp_bufs, 4, 2000);
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, NULL);
+            if (line != NULL) {
+                modem_strip_prefix_copy(info->imsi, sizeof(info->imsi), line, "+CIMI:");
+            }
+        } else {
             MODEM_LOGE("Get IMSI failed(ret = %d)!", ret);
         }
-        if (strlen(info->imsi) < 5) strncpy(info->plmn_id, "-", sizeof(info->plmn_id) - 1);
-        else strncpy(info->plmn_id, info->imsi, 5);
-
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCCID\r\n", rsp_bufs, 2, 500);
-        if (ret == 2) {
-            ret = MODEM_OK;
-            if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-            value_ptr = strstr(rsp_bufs[0], "+QCCID:");
-            if (value_ptr == NULL) strncpy(info->iccid, rsp_bufs[0], sizeof(info->iccid) - 1);
-            else strncpy(info->iccid, value_ptr + strlen("+QCCID:"), sizeof(info->iccid) - 1);
+        if (strlen(info->imsi) >= 5) {
+            memcpy(info->plmn_id, info->imsi, 5);
+            info->plmn_id[5] = '\0';
         }
-        if (ret != MODEM_OK) {
-            strncpy(info->iccid, "-", sizeof(info->iccid) - 1);
+
+        /* ICCID: AT+QCCID -> fallback AT+CCID -> fallback AT+ICCID */
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCCID\r\n", rsp_bufs, 4, 500);
+        if (ret <= 0 || !modem_rsp_has_ok(rsp_bufs, ret)) {
+            ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CCID\r\n", rsp_bufs, 4, 500);
+        }
+        if (ret <= 0 || !modem_rsp_has_ok(rsp_bufs, ret)) {
+            ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+ICCID\r\n", rsp_bufs, 4, 500);
+        }
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, NULL);
+            if (line != NULL) {
+                if (strstr(line, "+QCCID:") != NULL) {
+                    modem_strip_prefix_copy(info->iccid, sizeof(info->iccid), strstr(line, "+QCCID:"), "+QCCID:");
+                } else if (strstr(line, "+CCID:") != NULL) {
+                    modem_strip_prefix_copy(info->iccid, sizeof(info->iccid), strstr(line, "+CCID:"), "+CCID:");
+                } else if (strstr(line, "+ICCID:") != NULL) {
+                    modem_strip_prefix_copy(info->iccid, sizeof(info->iccid), strstr(line, "+ICCID:"), "+ICCID:");
+                } else {
+                    modem_copy_trimmed(info->iccid, sizeof(info->iccid), line, 1);
+                }
+            }
+        } else {
             MODEM_LOGE("Get ICCID failed(ret = %d)!", ret);
         }
     }
-    
-    // Get Signal Quality
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CSQ\r\n", rsp_bufs, 2, 500);
-    if (ret == 2) {
-        ret = MODEM_OK;
-        if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-        else if (sscanf(rsp_bufs[0], "+CSQ: %d,%d", &csq, &ber) != 2) ret = MODEM_ERR_FMT;
-        else {
+
+    /* Signal Quality (AT+CSQ) */
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CSQ\r\n", rsp_bufs, 4, 500);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        line = modem_find_data_line(rsp_bufs, ret, "+CSQ:");
+        if (line != NULL && sscanf(line, "+CSQ: %d,%d", &csq, &ber) == 2) {
+            info->csq_value = csq;
+            info->ber_value = ber;
             if (csq >= 0 && csq <= 31) {
                 dBm = -113 + 2 * csq;
-                info->csq_value = csq;
-                info->ber_value = ber;
                 info->rssi = dBm;
                 if (dBm >= -53) info->csq_level = 5;
                 else if (dBm >= -63) info->csq_level = 4;
@@ -1014,90 +1988,151 @@ int modem_device_get_info(modem_info_t *info, uint8_t is_update_all)
                 else if (dBm >= -83) info->csq_level = 2;
                 else if (dBm >= -93) info->csq_level = 1;
                 else info->csq_level = 0;
-            } else info->csq_level = 0;
+            }
         }
-    }
-    if (ret != MODEM_OK) {
-        info->csq_value = 99;
-        info->ber_value = 99;
-        info->rssi = -113;
-        info->csq_level = 0;
+    } else {
         MODEM_LOGE("Get CSQ failed(ret = %d)!", ret);
     }
 
-    // Get Operator
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+COPS?\r\n", rsp_bufs, 2, 5000);
-    if (ret == 2) {
-        ret = MODEM_OK;
-        if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-        else {
-            value_ptr = strstr(rsp_bufs[0], ",\"");
-            if (value_ptr == NULL) ret = MODEM_ERR_FAILED;
-            else {
-                value_ptr2 = strstr(value_ptr + 2, "\",");
-                if (value_ptr2 == NULL) ret = MODEM_ERR_FMT;
-                else if (((uint32_t)value_ptr2 - (uint32_t)value_ptr - 2) >= sizeof(info->operator)) ret = MODEM_ERR_INVALID_SIZE;
-                else {
-                    memcpy(info->operator, value_ptr + 2, ((uint32_t)value_ptr2 - (uint32_t)value_ptr - 2));
-                    info->operator[((uint32_t)value_ptr2 - (uint32_t)value_ptr - 2)] = '\0';
+    /* Operator (AT+COPS?) */
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+COPS?\r\n", rsp_bufs, 4, 3000);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        line = modem_find_data_line(rsp_bufs, ret, "+COPS:");
+        if (line != NULL) {
+            const char *colon = strchr(line, ':');
+            if (colon != NULL) {
+                int nf;
+                int32_t act_val = -1;
+                modem_copy_trimmed(line_copy, sizeof(line_copy), colon + 1, 0);
+                nf = modem_split_csv(line_copy, fields, 8);
+                if (nf >= 3 && fields[2][0] != '\0') {
+                    modem_copy_trimmed(info->operator, sizeof(info->operator), fields[2], 1);
+                }
+                if (nf >= 4 && modem_parse_int_field(fields[3], &act_val)) {
+                    cops_act = (int)act_val;
                 }
             }
         }
-    }
-    if (ret != MODEM_OK) {
-        strncpy(info->operator, "-", sizeof(info->operator) - 1);
+    } else {
         MODEM_LOGE("Get Operator failed(ret = %d)!", ret);
     }
 
-    // Get Network Info (+QNWINFO: "FDD LTE","46011","LTE BAND 5",2452)
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QNWINFO\r\n", rsp_bufs, 2, 1000);
-    if (ret == 2) {
-        ret = MODEM_OK;
-        if (strstr(rsp_bufs[1], "OK") == NULL) ret = MODEM_ERR_FAILED;
-        else {
-            value_ptr = strstr(rsp_bufs[0], "+QNWINFO: \"");
-            if (value_ptr == NULL) ret = MODEM_ERR_FAILED;
-            else {
-                value_ptr += strlen("+QNWINFO: \"");
-                value_ptr2 = strstr(value_ptr, "\",\"");
-                if (value_ptr2 == NULL) ret = MODEM_ERR_FMT;
-                else if (((uint32_t)value_ptr2 - (uint32_t)value_ptr) >= sizeof(info->network_type)) ret = MODEM_ERR_INVALID_SIZE;
-                else {
-                    memcpy(info->network_type, value_ptr, ((uint32_t)value_ptr2 - (uint32_t)value_ptr));
-                    info->network_type[((uint32_t)value_ptr2 - (uint32_t)value_ptr)] = '\0';
+    /* Network Info: +QNWINFO: "<AcT>","<oper>","<band>",<channel> */
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QNWINFO\r\n", rsp_bufs, 4, 1000);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        line = modem_find_data_line(rsp_bufs, ret, "+QNWINFO:");
+        if (line != NULL) {
+            const char *colon = strchr(line, ':');
+            if (colon != NULL) {
+                int nf;
+                int32_t ch = -1;
+                modem_copy_trimmed(line_copy, sizeof(line_copy), colon + 1, 0);
+                nf = modem_split_csv(line_copy, fields, 8);
+                if (nf >= 1 && fields[0][0] != '\0' &&
+                    strcmp(fields[0], "NONE") != 0 && strcmp(fields[0], "No Service") != 0) {
+                    modem_copy_trimmed(info->network_type, sizeof(info->network_type), fields[0], 1);
+                    if (strstr(fields[0], "FDD") != NULL) {
+                        snprintf(info->duplex_mode, sizeof(info->duplex_mode), "FDD");
+                    } else if (strstr(fields[0], "TDD") != NULL) {
+                        snprintf(info->duplex_mode, sizeof(info->duplex_mode), "TDD");
+                    }
+                }
+                if (nf >= 2 && strlen(fields[1]) >= 5 && strlen(fields[1]) <= 6) {
+                    modem_copy_trimmed(info->plmn_id, sizeof(info->plmn_id), fields[1], 1);
+                }
+                if (nf >= 3 && fields[2][0] != '\0' &&
+                    strcmp(fields[2], "NONE") != 0 && strcmp(fields[2], "No Service") != 0) {
+                    modem_copy_trimmed(info->band, sizeof(info->band), fields[2], 1);
+                }
+                if (nf >= 4 && modem_parse_int_field(fields[3], &ch) && ch >= 0) {
+                    info->arfcn = ch;
                 }
             }
         }
     }
-    if (ret != MODEM_OK) {
-        strncpy(info->network_type, "-", sizeof(info->network_type) - 1);
-        MODEM_LOGE("Get Network Type failed(ret = %d)!", ret);
+
+    /* Registration status, TAC/LAC, Cell ID (5G SA C5GREG -> 4G CEREG -> 2G/3G CGREG/CREG) */
+    ret = modem_device_get_network_status_ex(&net_status,
+                                             info->lac, sizeof(info->lac),
+                                             info->cell_id, sizeof(info->cell_id),
+                                             &reg_act);
+    if (ret >= 1) {
+        if (net_status == 0) snprintf(info->registration_status, sizeof(info->registration_status), "Not registered");
+        else if (net_status == 1) snprintf(info->registration_status, sizeof(info->registration_status), "Registered (Home network)");
+        else if (net_status == 2) snprintf(info->registration_status, sizeof(info->registration_status), "Searching");
+        else if (net_status == 3) snprintf(info->registration_status, sizeof(info->registration_status), "Registration denied");
+        else if (net_status == 4) snprintf(info->registration_status, sizeof(info->registration_status), "Unknown");
+        else if (net_status == 5) snprintf(info->registration_status, sizeof(info->registration_status), "Registered (Roaming)");
+        else snprintf(info->registration_status, sizeof(info->registration_status), "Unknown(%d)", net_status);
+    } else {
+        MODEM_LOGE("Get registration info failed(ret = %d)!", ret);
     }
 
-    // SIM card registration status、LAC、Cell ID, (+CREG: 2,1,"5F0C","E0B70B",7)
-    strncpy(info->lac, "-", sizeof(info->lac) - 1);
-    strncpy(info->cell_id, "-", sizeof(info->cell_id) - 1);
-    strncpy(info->registration_status, "Unknown", sizeof(info->registration_status) - 1);
+    /* Detailed RF / Serving Cell info (Quectel 4G LTE / 5G SA / 5G NSA) */
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QENG=\"servingcell\"\r\n", rsp_bufs, 6, 1000);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        modem_parse_qeng_servingcell(rsp_bufs, ret, info);
+    }
 
-    ret = modem_device_get_network_status(&net_status, info->lac, info->cell_id, NULL);
-    if (ret == 3) {
-        if (net_status == 0) strncpy(info->registration_status, "Not registered", sizeof(info->registration_status) - 1);
-        else if (net_status == 1) strncpy(info->registration_status, "Registered (Home network)", sizeof(info->registration_status) - 1);
-        else if (net_status == 2) strncpy(info->registration_status, "Searching", sizeof(info->registration_status) - 1);
-        else if (net_status == 3) strncpy(info->registration_status, "Registration denied", sizeof(info->registration_status) - 1);
-        else if (net_status == 4) strncpy(info->registration_status, "Unknown", sizeof(info->registration_status) - 1);
-        else if (net_status == 5) strncpy(info->registration_status, "Registered (Roaming)", sizeof(info->registration_status) - 1);
-        else sprintf(info->registration_status, "Unknown(%d)", net_status);
-    } else MODEM_LOGE("Get CREG info failed(ret = %d)!", ret);
+    /* Fallback RF quality: Quectel AT+QCSQ */
+    if (info->rsrp == MODEM_RF_VALUE_INVALID || info->sinr == MODEM_RF_VALUE_INVALID) {
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCSQ\r\n", rsp_bufs, 4, 500);
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, "+QCSQ:");
+            if (line != NULL) {
+                modem_parse_qcsq(line, info);
+            }
+        }
+    }
 
-    modem_device_free_rsp_bufs(rsp_bufs, 2);
+    /* Generic 3GPP fallback RF quality: AT+CESQ */
+    if (info->rsrp == MODEM_RF_VALUE_INVALID) {
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CESQ\r\n", rsp_bufs, 4, 500);
+        if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+            line = modem_find_data_line(rsp_bufs, ret, "+CESQ:");
+            if (line != NULL) {
+                int rxlev = 99, cesq_ber = 99, rscp = 255, ecno = 255, rsrq_idx = 255, rsrp_idx = 255;
+                if (sscanf(line, "+CESQ: %d,%d,%d,%d,%d,%d",
+                           &rxlev, &cesq_ber, &rscp, &ecno, &rsrq_idx, &rsrp_idx) == 6) {
+                    if (rsrp_idx >= 0 && rsrp_idx <= 97) {
+                        info->rsrp = -140 + rsrp_idx;
+                    }
+                    if (info->rsrq == MODEM_RF_VALUE_INVALID && rsrq_idx >= 0 && rsrq_idx <= 34) {
+                        info->rsrq = (rsrq_idx - 39) / 2;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Fallback network type from COPS / C5GREG / CEREG AcT if QNWINFO/QENG absent */
+    if (strcmp(info->network_type, "-") == 0) {
+        const char *act_str = modem_act_to_network_type(reg_act >= 0 ? reg_act : cops_act);
+        if (act_str != NULL) {
+            snprintf(info->network_type, sizeof(info->network_type), "%s", act_str);
+        }
+    }
+
+    /* On 5G NR-SA, AT+CSQ often reports 99; derive signal bars from RSRP */
+    if (info->csq_level == 0 && info->rsrp != MODEM_RF_VALUE_INVALID) {
+        if (info->rsrp >= -85) info->csq_level = 5;
+        else if (info->rsrp >= -95) info->csq_level = 4;
+        else if (info->rsrp >= -105) info->csq_level = 3;
+        else if (info->rsrp >= -115) info->csq_level = 2;
+        else if (info->rsrp >= -125) info->csq_level = 1;
+        else info->csq_level = 0;
+    }
+
+    modem_device_free_rsp_bufs(rsp_bufs, 8);
     return MODEM_OK;
 }
 
 int modem_device_restart_network(void)
 {
     int ret = MODEM_OK;
-    if (modem_state != MODEM_STATE_INIT) return MODEM_ERR_INVALID_STATE;
+    if (!modem_device_is_at_ready()) {
+        return (modem_state == MODEM_STATE_LINK_LOST) ? MODEM_ERR_HW_NOT_CNT : MODEM_ERR_INVALID_STATE;
+    }
 
     MODEM_LOGD("Restart Modem Network...");
     ret = modem_at_cmd_wait_ok(&modem_at_handle, "AT+CFUN=4\r\n", 3000);
@@ -1116,31 +2151,57 @@ int modem_device_set_config(const modem_config_t *config)
     char at_cmd[MODEM_AT_CMD_LEN_MAXIMUM] = {0};
     uint8_t is_need_restart_network = 0;
     if (config == NULL) return MODEM_ERR_INVALID_ARG;
-    if (modem_state != MODEM_STATE_INIT) return MODEM_ERR_INVALID_STATE;
-    
+    if (!modem_device_is_at_ready()) {
+        return (modem_state == MODEM_STATE_LINK_LOST) ? MODEM_ERR_HW_NOT_CNT : MODEM_ERR_INVALID_STATE;
+    }
+
     if (config->apn[0] != 0 && strcmp(config->apn, g_modem_config.apn) != 0) {
-        // Deactivate PDP context
-        modem_at_cmd_wait_ok(&modem_at_handle, "AT+QIDEACT=1\r\n", 3000);
-        // Set PDP context
+        /* Deactivate PDP context (best-effort; non-Quectel modules may ignore QIDEACT) */
+        (void)modem_at_cmd_wait_ok(&modem_at_handle, "AT+QIDEACT=1\r\n", 1500);
+        /* Set standard 3GPP PDP context (try IPV4V6, fallback to IP) */
         snprintf(at_cmd, sizeof(at_cmd), "AT+CGDCONT=1,\"IPV4V6\",\"%s\"\r\n", config->apn);
-        ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 500);
-        if (ret != MODEM_OK) return ret;
+        ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 1000);
+        if (ret != MODEM_OK) {
+            snprintf(at_cmd, sizeof(at_cmd), "AT+CGDCONT=1,\"IP\",\"%s\"\r\n", config->apn);
+            ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 1000);
+            if (ret != MODEM_OK) return ret;
+        }
         MODEM_LOGD("Set Modem APN: %s => %s.", g_modem_config.apn, config->apn);
         strncpy(g_modem_config.apn, config->apn, sizeof(g_modem_config.apn) - 1);
+        g_modem_config.apn[sizeof(g_modem_config.apn) - 1] = '\0';
         is_need_restart_network = 1;
     }
 
-    if (strcmp(config->apn, g_modem_config.apn) != 0 || strcmp(config->user, g_modem_config.user) != 0 || strcmp(config->passwd, g_modem_config.passwd) != 0 || config->authentication != g_modem_config.authentication) {
-        // Deactivate PDP context
-        modem_at_cmd_wait_ok(&modem_at_handle, "AT+QIDEACT=1\r\n", 3000);
-        // Set PDP context
-        snprintf(at_cmd, sizeof(at_cmd), "AT+QICSGP=1,3,\"%s\",\"%s\",\"%s\",%d\r\n", config->apn, config->user, config->passwd, config->authentication);
-        ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 500);
-        if (ret != MODEM_OK) return ret;
-        MODEM_LOGD("Set Modem QICSGP: %s, %s, %s, %d => %s, %s, %s, %d.", g_modem_config.apn, g_modem_config.user, g_modem_config.passwd, g_modem_config.authentication, config->apn, config->user, config->passwd, config->authentication);
+    if (strcmp(config->apn, g_modem_config.apn) != 0 ||
+        strcmp(config->user, g_modem_config.user) != 0 ||
+        strcmp(config->passwd, g_modem_config.passwd) != 0 ||
+        config->authentication != g_modem_config.authentication) {
+        (void)modem_at_cmd_wait_ok(&modem_at_handle, "AT+QIDEACT=1\r\n", 1500);
+        snprintf(at_cmd, sizeof(at_cmd), "AT+QICSGP=1,3,\"%s\",\"%s\",\"%s\",%d\r\n",
+                 config->apn, config->user, config->passwd, config->authentication);
+        ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 1000);
+        if (ret != MODEM_OK) {
+            /* Standard 3GPP fallback: CGDCONT + CGAUTH */
+            snprintf(at_cmd, sizeof(at_cmd), "AT+CGDCONT=1,\"IPV4V6\",\"%s\"\r\n", config->apn);
+            ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 1000);
+            if (ret != MODEM_OK) {
+                snprintf(at_cmd, sizeof(at_cmd), "AT+CGDCONT=1,\"IP\",\"%s\"\r\n", config->apn);
+                ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 1000);
+            }
+            if (ret == MODEM_OK && config->authentication > 0) {
+                snprintf(at_cmd, sizeof(at_cmd), "AT+CGAUTH=1,%d,\"%s\",\"%s\"\r\n",
+                         config->authentication, config->passwd, config->user);
+                (void)modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 1000);
+            }
+            if (ret != MODEM_OK) return ret;
+        }
+        MODEM_LOGD("Set Modem PDP Auth: %s, %s, auth=%d.", config->apn, config->user, config->authentication);
         strncpy(g_modem_config.apn, config->apn, sizeof(g_modem_config.apn) - 1);
+        g_modem_config.apn[sizeof(g_modem_config.apn) - 1] = '\0';
         strncpy(g_modem_config.user, config->user, sizeof(g_modem_config.user) - 1);
+        g_modem_config.user[sizeof(g_modem_config.user) - 1] = '\0';
         strncpy(g_modem_config.passwd, config->passwd, sizeof(g_modem_config.passwd) - 1);
+        g_modem_config.passwd[sizeof(g_modem_config.passwd) - 1] = '\0';
         g_modem_config.authentication = config->authentication;
         is_need_restart_network = 1;
     }
@@ -1165,9 +2226,11 @@ int modem_device_set_config(const modem_config_t *config)
         ret = modem_at_cmd_wait_ok(&modem_at_handle, at_cmd, 500);
         if (ret == MODEM_OK) {
             MODEM_LOGD("Set Modem Roaming: %d => %d.", g_modem_config.is_enable_roam, config->is_enable_roam);
-            g_modem_config.is_enable_roam = config->is_enable_roam;
             is_need_restart_network = 1;
+        } else {
+            MODEM_LOGD("AT+QCFG=\"roamservice\" not supported on this module (ret=%d), skipping", ret);
         }
+        g_modem_config.is_enable_roam = config->is_enable_roam;
     }
 
     if (is_need_restart_network) modem_device_restart_network();
@@ -1175,11 +2238,13 @@ int modem_device_set_config(const modem_config_t *config)
     if (config->pin[0] != 0) {
         MODEM_LOGD("Set Modem PIN: %s => %s.", g_modem_config.pin, config->pin);
         strncpy(g_modem_config.pin, config->pin, sizeof(g_modem_config.pin) - 1);
+        g_modem_config.pin[sizeof(g_modem_config.pin) - 1] = '\0';
     }
     
     if (config->puk[0] != 0) {
         MODEM_LOGD("Set Modem PUK: %s => %s.", g_modem_config.puk, config->puk);
         strncpy(g_modem_config.puk, config->puk, sizeof(g_modem_config.puk) - 1);
+        g_modem_config.puk[sizeof(g_modem_config.puk) - 1] = '\0';
     }
 
     if (config->isp_selected != g_modem_config.isp_selected) {
@@ -1213,178 +2278,194 @@ int modem_device_get_config(modem_config_t *config)
     memset(config, 0, sizeof(modem_config_t));
     rsp_bufs = modem_device_malloc_rsp_bufs(8);
     if (rsp_bufs == NULL) return MODEM_ERR_MEM;
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGDCONT?\r\n", rsp_bufs, 8, 500);
-    if (ret < 1) {
-        modem_device_free_rsp_bufs(rsp_bufs, 8);
-        return ret;
+
+    /* 1. Try Quectel AT+QICSGP=<cid> first (default CID 1): returns the canonical
+     *    data APN + auth credentials without being confused by IMS/SOS contexts. */
+    context_id = (g_modem_config.apn_context_id >= 1 && g_modem_config.apn_context_id <= 16)
+                 ? g_modem_config.apn_context_id : 1;
+    snprintf(cmd_str, sizeof(cmd_str), "AT+QICSGP=%d\r\n", context_id);
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, cmd_str, rsp_bufs, 4, 500);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        const char *qline = modem_find_data_line(rsp_bufs, ret, "+QICSGP:");
+        if (qline != NULL) {
+            char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+            char *f[8] = {0};
+            const char *colon = strchr(qline, ':');
+            if (colon != NULL) {
+                int nf;
+                modem_copy_trimmed(line_copy, sizeof(line_copy), colon + 1, 0);
+                nf = modem_split_csv(line_copy, f, 8);
+                if (nf >= 2) {
+                    modem_copy_trimmed(config->apn, sizeof(config->apn), f[1], 1);
+                    strncpy(g_modem_config.apn, config->apn, sizeof(g_modem_config.apn) - 1);
+                    g_modem_config.apn[sizeof(g_modem_config.apn) - 1] = '\0';
+                }
+                if (nf >= 3) {
+                    modem_copy_trimmed(config->user, sizeof(config->user), f[2], 1);
+                    strncpy(g_modem_config.user, config->user, sizeof(g_modem_config.user) - 1);
+                    g_modem_config.user[sizeof(g_modem_config.user) - 1] = '\0';
+                }
+                if (nf >= 4) {
+                    modem_copy_trimmed(config->passwd, sizeof(config->passwd), f[3], 1);
+                    strncpy(g_modem_config.passwd, config->passwd, sizeof(g_modem_config.passwd) - 1);
+                    g_modem_config.passwd[sizeof(g_modem_config.passwd) - 1] = '\0';
+                }
+                if (nf >= 5) {
+                    config->authentication = (uint8_t)atoi(f[4]);
+                    g_modem_config.authentication = config->authentication;
+                }
+                config->apn_context_id = (uint8_t)context_id;
+                g_modem_config.apn_context_id = config->apn_context_id;
+            }
+        }
     }
-    for (index = 0; index < ret; index++) {
-        if (strstr(rsp_bufs[index], "+CGDCONT:") != NULL) {
-            // Find the context ID
+
+    /* 2. Fallback to standard 3GPP AT+CGDCONT? when QICSGP is unsupported or empty.
+     *    Prefer CID 1 and ignore dedicated IMS/SOS contexts unless nothing else exists. */
+    if (config->apn[0] == '\0') {
+        ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+CGDCONT?\r\n", rsp_bufs, 8, 500);
+        if (ret < 1 && config->apn_context_id == 0) {
+            modem_device_free_rsp_bufs(rsp_bufs, 8);
+            return ret;
+        }
+        for (index = 0; index < ret; index++) {
+            int row_cid = 0;
+            if (strstr(rsp_bufs[index], "+CGDCONT:") == NULL) continue;
             value_ptr1 = NULL;
             do {
-                // +CGDCONT: 1,"IP","",0
                 value_ptr1 = strstr(rsp_bufs[index], ",\"IP\",\"");
                 if (value_ptr1 != NULL) {
-                    context_id = *(value_ptr1 - 1) - '0';
-                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') context_id = (*(value_ptr1 - 2) - '0') * 10 + context_id;
+                    row_cid = *(value_ptr1 - 1) - '0';
+                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') row_cid = (*(value_ptr1 - 2) - '0') * 10 + row_cid;
                     value_ptr1 += strlen(",\"IP\",\"");
                     break;
                 }
-                // +CGDCONT: 1,"IPV4V6","",0
                 value_ptr1 = strstr(rsp_bufs[index], ",\"IPV4V6\",\"");
                 if (value_ptr1 != NULL) {
-                    context_id = *(value_ptr1 - 1) - '0';
-                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') context_id = (*(value_ptr1 - 2) - '0') * 10 + context_id;
+                    row_cid = *(value_ptr1 - 1) - '0';
+                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') row_cid = (*(value_ptr1 - 2) - '0') * 10 + row_cid;
                     value_ptr1 += strlen(",\"IPV4V6\",\"");
                     break;
                 }
-                // +CGDCONT: 1,"IPV6","",0
                 value_ptr1 = strstr(rsp_bufs[index], ",\"IPV6\",\"");
                 if (value_ptr1 != NULL) {
-                    context_id = *(value_ptr1 - 1) - '0';
-                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') context_id = (*(value_ptr1 - 2) - '0') * 10 + context_id;
+                    row_cid = *(value_ptr1 - 1) - '0';
+                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') row_cid = (*(value_ptr1 - 2) - '0') * 10 + row_cid;
                     value_ptr1 += strlen(",\"IPV6\",\"");
                     break;
                 }
-                // +CGDCONT: 1,"PPP","",0
                 value_ptr1 = strstr(rsp_bufs[index], ",\"PPP\",\"");
                 if (value_ptr1 != NULL) {
-                    context_id = *(value_ptr1 - 1) - '0';
-                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') context_id = (*(value_ptr1 - 2) - '0') * 10 + context_id;
+                    row_cid = *(value_ptr1 - 1) - '0';
+                    if (*(value_ptr1 - 2) >= '0' && *(value_ptr1 - 2) <= '9') row_cid = (*(value_ptr1 - 2) - '0') * 10 + row_cid;
                     value_ptr1 += strlen(",\"PPP\",\"");
                     break;
                 }
             } while (0);
-            // Get the APN
             if (value_ptr1 != NULL) {
+                char row_apn[sizeof(config->apn)] = {0};
                 value_ptr2 = strchr(value_ptr1, '"');
-                if (value_ptr2 == NULL) {
-                    modem_device_free_rsp_bufs(rsp_bufs, 8);
-                    return MODEM_ERR_FAILED;
-                }
-                if (value_ptr2 > value_ptr1) {
+                if (value_ptr2 != NULL && value_ptr2 > value_ptr1) {
                     size_t apn_len = (size_t)(value_ptr2 - value_ptr1);
-                    if (apn_len >= sizeof(config->apn)) apn_len = sizeof(config->apn) - 1;
-                    memcpy(config->apn, value_ptr1, apn_len);
-                    config->apn[apn_len] = '\0';
+                    if (apn_len >= sizeof(row_apn)) apn_len = sizeof(row_apn) - 1;
+                    memcpy(row_apn, value_ptr1, apn_len);
+                    row_apn[apn_len] = '\0';
+                }
+                /* Skip carrier-internal IMS/SOS APNs on auxiliary CIDs (e.g. CID 11 "ims"). */
+                if (row_cid != 1 &&
+                    (strcasecmp(row_apn, "ims") == 0 || strcasecmp(row_apn, "sos") == 0)) {
+                    continue;
+                }
+                if (row_apn[0] != '\0') {
+                    snprintf(config->apn, sizeof(config->apn), "%s", row_apn);
                     strncpy(g_modem_config.apn, config->apn, sizeof(g_modem_config.apn) - 1);
                     g_modem_config.apn[sizeof(g_modem_config.apn) - 1] = '\0';
+                    config->apn_context_id = (uint8_t)row_cid;
+                    g_modem_config.apn_context_id = config->apn_context_id;
+                    break;
                 }
             }
         }
-        if (config->apn[0] != 0) {
-            config->apn_context_id = context_id;
-            g_modem_config.apn_context_id = config->apn_context_id;
-            break;
-        }
     }
-    
+
     if (config->apn_context_id == 0) {
         config->apn_context_id = 1;
         g_modem_config.apn_context_id = config->apn_context_id;
     }
-    if (context_id > 0) {
-        snprintf(cmd_str, sizeof(cmd_str), "AT+QICSGP=%d\r\n", context_id);
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, cmd_str, rsp_bufs, 2, 500);
-        if (ret < 1) {
-            modem_device_free_rsp_bufs(rsp_bufs, 8);
-            return ret;
-        }
-        if (strstr(rsp_bufs[0], "+QICSGP:") != NULL) {
-            value_ptr1 = strstr(rsp_bufs[0], ",\"");
-            if (value_ptr1 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            value_ptr1 += strlen(",\"");
-            value_ptr2 = strchr(value_ptr1, '"');
-            if (value_ptr2 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            if (value_ptr2 == value_ptr1) {
-                config->apn[0] = 0;
-                g_modem_config.apn[0] = 0;
-            } else {
-                size_t len_apn = (size_t)(value_ptr2 - value_ptr1);
-                if (len_apn >= sizeof(config->apn)) len_apn = sizeof(config->apn) - 1;
-                memcpy(config->apn, value_ptr1, len_apn);
-                config->apn[len_apn] = '\0';
-                strncpy(g_modem_config.apn, config->apn, sizeof(g_modem_config.apn) - 1);
-                g_modem_config.apn[sizeof(g_modem_config.apn) - 1] = '\0';
-            }
-            value_ptr1 = strstr(value_ptr2, ",\"");
-            if (value_ptr1 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            value_ptr1 += strlen(",\"");
-            value_ptr2 = strchr(value_ptr1, '"');
-            if (value_ptr2 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            if (value_ptr2 == value_ptr1) {
-                config->user[0] = 0;
-                g_modem_config.user[0] = 0;
-            } else {
-                size_t len_usr = (size_t)(value_ptr2 - value_ptr1);
-                if (len_usr >= sizeof(config->user)) len_usr = sizeof(config->user) - 1;
-                memcpy(config->user, value_ptr1, len_usr);
-                config->user[len_usr] = '\0';
-                strncpy(g_modem_config.user, config->user, sizeof(g_modem_config.user) - 1);
-                g_modem_config.user[sizeof(g_modem_config.user) - 1] = '\0';
-            }
-            value_ptr1 = strstr(value_ptr2, ",\"");
-            if (value_ptr1 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            value_ptr1 += strlen(",\"");
-            value_ptr2 = strchr(value_ptr1, '"');
-            if (value_ptr2 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            if (value_ptr2 == value_ptr1) {
-                config->passwd[0] = 0;
-                g_modem_config.passwd[0] = 0;
-            } else {
-                size_t len_pwd = (size_t)(value_ptr2 - value_ptr1);
-                if (len_pwd >= sizeof(config->passwd)) len_pwd = sizeof(config->passwd) - 1;
-                memcpy(config->passwd, value_ptr1, len_pwd);
-                config->passwd[len_pwd] = '\0';
-                strncpy(g_modem_config.passwd, config->passwd, sizeof(g_modem_config.passwd) - 1);
-                g_modem_config.passwd[sizeof(g_modem_config.passwd) - 1] = '\0';
-            }
-            value_ptr1 = strstr(value_ptr2, ",");
-            if (value_ptr1 == NULL) {
-                modem_device_free_rsp_bufs(rsp_bufs, 8);
-                return MODEM_ERR_FAILED;
-            }
-            value_ptr1 += strlen(",");
-            config->authentication = atoi(value_ptr1);
-            g_modem_config.authentication = config->authentication;
-        }
-    }
 
-    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCFG=\"roamservice\"\r\n", rsp_bufs, 2, 500);
-    if (ret < 1) {
-        modem_device_free_rsp_bufs(rsp_bufs, 8);
-        return ret;
-    }
-    if (strstr(rsp_bufs[0], "+QCFG:") != NULL) {
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+QCFG=\"roamservice\"\r\n", rsp_bufs, 4, 500);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret) && strstr(rsp_bufs[0], "+QCFG:") != NULL) {
         value_ptr1 = strstr(rsp_bufs[0], "\",");
-        if (value_ptr1 == NULL) {
-            modem_device_free_rsp_bufs(rsp_bufs, 8);
-            return MODEM_ERR_FAILED;
-        }
-        value_ptr1 += strlen("\",");
-        {
-            int roam_val = atoi(value_ptr1);
+        if (value_ptr1 != NULL) {
+            int roam_val = atoi(value_ptr1 + 2);
             config->is_enable_roam = (roam_val == 2) ? 1u : 0u;
             g_modem_config.is_enable_roam = config->is_enable_roam;
+        }
+    } else {
+        config->is_enable_roam = g_modem_config.is_enable_roam;
+    }
+
+    /* Read back manual PLMN lock state via standard 3GPP AT+COPS?
+     * mode=0 (auto) -> plmn stays empty so Save won't accidentally force manual lock.
+     * mode=1/4 (manual) -> read numeric PLMN (switching display format temporarily if needed). */
+    ret = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+COPS?\r\n", rsp_bufs, 4, 500);
+    if (ret > 0 && modem_rsp_has_ok(rsp_bufs, ret)) {
+        const char *cops_line = modem_find_data_line(rsp_bufs, ret, "+COPS:");
+        if (cops_line != NULL) {
+            const char *colon = strchr(cops_line, ':');
+            if (colon != NULL) {
+                char line_copy[MODEM_AT_RSP_LEN_MAXIMUM];
+                char *f[6] = {0};
+                int nf;
+                int32_t mode = 0, fmt = -1;
+                modem_copy_trimmed(line_copy, sizeof(line_copy), colon + 1, 0);
+                nf = modem_split_csv(line_copy, f, 6);
+                if (nf >= 1 && modem_parse_int_field(f[0], &mode)) {
+                    if (mode == 0) {
+                        g_modem_config.plmn[0] = '\0';
+                    } else if (mode == 1 || mode == 4) {
+                        char locked_plmn[sizeof(g_modem_config.plmn)] = {0};
+                        if (nf >= 3 && modem_parse_int_field(f[1], &fmt) && fmt == 2) {
+                            modem_copy_trimmed(locked_plmn, sizeof(locked_plmn), f[2], 1);
+                        } else {
+                            if (modem_at_cmd_wait_ok(&modem_at_handle, "AT+COPS=3,2\r\n", 500) == MODEM_OK) {
+                                int r2 = modem_at_cmd_wait_rsp(&modem_at_handle, "AT+COPS?\r\n", rsp_bufs, 4, 500);
+                                if (r2 > 0 && modem_rsp_has_ok(rsp_bufs, r2)) {
+                                    const char *c2 = modem_find_data_line(rsp_bufs, r2, "+COPS:");
+                                    const char *col2 = c2 ? strchr(c2, ':') : NULL;
+                                    if (col2 != NULL) {
+                                        char lc2[MODEM_AT_RSP_LEN_MAXIMUM];
+                                        char *f2[6] = {0};
+                                        modem_copy_trimmed(lc2, sizeof(lc2), col2 + 1, 0);
+                                        if (modem_split_csv(lc2, f2, 6) >= 3) {
+                                            modem_copy_trimmed(locked_plmn, sizeof(locked_plmn), f2[2], 1);
+                                        }
+                                    }
+                                }
+                                (void)modem_at_cmd_wait_ok(&modem_at_handle, "AT+COPS=3,0\r\n", 500);
+                            }
+                        }
+                        if (locked_plmn[0] != '\0') {
+                            snprintf(g_modem_config.plmn, sizeof(g_modem_config.plmn), "%s", locked_plmn);
+                            if (g_modem_config.isp_selected == MODEM_OPERATOR_AUTO) {
+                                if (strcmp(locked_plmn, "46000") == 0 || strcmp(locked_plmn, "46002") == 0 ||
+                                    strcmp(locked_plmn, "46004") == 0 || strcmp(locked_plmn, "46007") == 0 ||
+                                    strcmp(locked_plmn, "46008") == 0) {
+                                    g_modem_config.isp_selected = MODEM_OPERATOR_CHINA_MOBILE;
+                                } else if (strcmp(locked_plmn, "46001") == 0 || strcmp(locked_plmn, "46006") == 0 ||
+                                           strcmp(locked_plmn, "46009") == 0) {
+                                    g_modem_config.isp_selected = MODEM_OPERATOR_CHINA_UNICOM;
+                                } else if (strcmp(locked_plmn, "46003") == 0 || strcmp(locked_plmn, "46005") == 0 ||
+                                           strcmp(locked_plmn, "46011") == 0) {
+                                    g_modem_config.isp_selected = MODEM_OPERATOR_CHINA_TELECOM;
+                                } else if (strcmp(locked_plmn, "311480") == 0) {
+                                    g_modem_config.isp_selected = MODEM_OPERATOR_AMERICAN_VERIZON;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1448,6 +2529,230 @@ modem_state_t modem_device_get_state(void)
     return modem_state;
 }
 
+modem_transport_t modem_device_get_transport(void)
+{
+    return modem_transport;
+}
+
+uint8_t modem_device_is_usb_transport(void)
+{
+    return (modem_transport == MODEM_TRANSPORT_USB_AT) ? 1u : 0u;
+}
+
+uint8_t modem_device_at_requires_disconnect(void)
+{
+    /* USB cellular modules run AT on a dedicated virtual serial port while
+     * network data flows over NCM/RNDIS, so no disconnect is needed.
+     * Standard UART modules share a single UART with PPP and must drop PPP. */
+    if (modem_transport == MODEM_TRANSPORT_USB_AT) {
+        return 0u;
+    }
+    return 1u;
+}
+
+uint8_t modem_device_is_at_ready(void)
+{
+    if (modem_state != MODEM_STATE_INIT) {
+        return 0u;
+    }
+    if (modem_transport == MODEM_TRANSPORT_USB_AT) {
+        return usbh_quectel_at_is_ready() ? 1u : 0u;
+    }
+    return (modem_transport == MODEM_TRANSPORT_UART7) ? 1u : 0u;
+}
+
+void modem_device_set_event_cb(modem_event_cb_t cb)
+{
+    s_modem_event_cb = cb;
+}
+
+static uint8_t modem_qping_async_done_cb(const char *line, uint16_t post_ok_count, void *user_data)
+{
+    (void)post_ok_count;
+    (void)user_data;
+    if (line == NULL || strncasecmp(line, "+QPING:", 7) != 0) {
+        return 0;
+    }
+    /* Per-packet lines contain quoted IP ("8.8.8.8"); final summary line has no quotes
+     * and >= 3 commas: +QPING: <finresult>,<sent>,<rcvd>,<lost>[,<min>,<max>,<avg>]. */
+    if (strchr(line, '"') == NULL) {
+        int commas = 0;
+        for (const char *p = line; *p != '\0'; p++) {
+            if (*p == ',') commas++;
+        }
+        if (commas >= 3) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint8_t modem_prefix_async_done_cb(const char *line, uint16_t post_ok_count, void *user_data)
+{
+    const char *prefix = (const char *)user_data;
+    (void)post_ok_count;
+    if (line == NULL || prefix == NULL) return 0;
+    return (strncasecmp(line, prefix, strlen(prefix)) == 0) ? 1u : 0u;
+}
+
+int modem_device_send_at(const char *at_cmd, char *resp_buf, size_t resp_buf_size, uint32_t timeout_ms)
+{
+    char cmd_buf[MODEM_AT_CMD_LEN_MAXIMUM];
+    char **rsp_bufs = NULL;
+    size_t cmd_len;
+    int ret;
+    size_t offset = 0;
+    uint32_t post_ok_total_ms = 0;
+    uint32_t first_async_ms = 350;
+    uint32_t next_async_ms = 800;
+    uint8_t post_ok_only_on_bare_ok = 1;
+    at_async_done_cb_t done_cb = NULL;
+    void *done_user_data = NULL;
+    const char *trimmed_cmd;
+
+    if (at_cmd == NULL || at_cmd[0] == '\0' || resp_buf == NULL || resp_buf_size == 0) {
+        return MODEM_ERR_INVALID_ARG;
+    }
+    resp_buf[0] = '\0';
+
+    if (!modem_device_is_at_ready()) {
+        return (modem_state == MODEM_STATE_LINK_LOST ||
+                (modem_transport == MODEM_TRANSPORT_USB_AT && !usbh_quectel_at_is_ready()))
+                   ? MODEM_ERR_HW_NOT_CNT
+                   : MODEM_ERR_INVALID_STATE;
+    }
+
+    trimmed_cmd = at_cmd;
+    while (*trimmed_cmd == ' ' || *trimmed_cmd == '\t') trimmed_cmd++;
+
+    cmd_len = strlen(trimmed_cmd);
+    if (cmd_len == 0 || cmd_len >= sizeof(cmd_buf) - 3) {
+        return MODEM_ERR_INVALID_SIZE;
+    }
+    memcpy(cmd_buf, trimmed_cmd, cmd_len);
+    while (cmd_len > 0 && (cmd_buf[cmd_len - 1] == '\r' || cmd_buf[cmd_len - 1] == '\n')) {
+        cmd_len--;
+    }
+    cmd_buf[cmd_len++] = '\r';
+    cmd_buf[cmd_len++] = '\n';
+    cmd_buf[cmd_len] = '\0';
+
+    if (timeout_ms == 0) timeout_ms = 5000;
+    post_ok_total_ms = timeout_ms;
+
+    /* Detect two-phase async commands that respond OK immediately and emit results later. */
+    if (strncasecmp(trimmed_cmd, "AT+QPING=", 9) == 0 && trimmed_cmd[9] != '?') {
+        char args_copy[MODEM_AT_CMD_LEN_MAXIMUM];
+        char *f[6] = {0};
+        int nf;
+        int32_t ping_to_s = 4;
+        int32_t ping_num = 4;
+        uint32_t calc_ms;
+
+        modem_copy_trimmed(args_copy, sizeof(args_copy), trimmed_cmd + 9, 0);
+        nf = modem_split_csv(args_copy, f, 6);
+        if (nf >= 3 && modem_parse_int_field(f[2], &ping_to_s)) {
+            if (ping_to_s < 1) ping_to_s = 1;
+            if (ping_to_s > 10) ping_to_s = 10;
+        }
+        if (nf >= 4 && modem_parse_int_field(f[3], &ping_num)) {
+            if (ping_num < 1) ping_num = 1;
+            if (ping_num > 10) ping_num = 10;
+        }
+        calc_ms = (uint32_t)((ping_to_s * ping_num + 4) * 1000);
+        if (calc_ms > 22000U) calc_ms = 22000U;
+        post_ok_total_ms = (timeout_ms > calc_ms) ? timeout_ms : calc_ms;
+        first_async_ms = (uint32_t)((ping_to_s + 2) * 1000);
+        if (first_async_ms < 2500U) first_async_ms = 2500U;
+        if (first_async_ms > 8000U) first_async_ms = 8000U;
+        next_async_ms = first_async_ms;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_qping_async_done_cb;
+    } else if (strncasecmp(trimmed_cmd, "AT+QIDNSGIP=", 12) == 0 && trimmed_cmd[12] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 600U;
+        post_ok_only_on_bare_ok = 0;
+    } else if (strncasecmp(trimmed_cmd, "AT+QNTP=", 8) == 0 && trimmed_cmd[8] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QNTP:";
+    } else if (strncasecmp(trimmed_cmd, "AT+QHTTPGET", 11) == 0 && trimmed_cmd[11] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QHTTPGET:";
+    } else if (strncasecmp(trimmed_cmd, "AT+QHTTPPOST", 12) == 0 && trimmed_cmd[12] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QHTTPPOST:";
+    } else if (strncasecmp(trimmed_cmd, "AT+QIOPEN=", 10) == 0 && trimmed_cmd[10] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QIOPEN:";
+    } else if (strncasecmp(trimmed_cmd, "AT+QMTOPEN=", 11) == 0 && trimmed_cmd[11] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QMTOPEN:";
+    } else if (strncasecmp(trimmed_cmd, "AT+QMTCONN=", 11) == 0 && trimmed_cmd[11] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QMTCONN:";
+    } else if (strncasecmp(trimmed_cmd, "AT+QCELLLOC", 11) == 0 && trimmed_cmd[11] != '?') {
+        post_ok_total_ms = (timeout_ms > 10000U) ? timeout_ms : 10000U;
+        first_async_ms = post_ok_total_ms;
+        next_async_ms = 300U;
+        post_ok_only_on_bare_ok = 0;
+        done_cb = modem_prefix_async_done_cb;
+        done_user_data = (void *)"+QCELLLOC:";
+    }
+
+    rsp_bufs = modem_device_malloc_rsp_bufs(MODEM_AT_RSP_MAX_LINE_NUM);
+    if (rsp_bufs == NULL) {
+        return MODEM_ERR_MEM;
+    }
+
+    ret = modem_at_cmd_wait_async(&modem_at_handle, cmd_buf, rsp_bufs, MODEM_AT_RSP_MAX_LINE_NUM,
+                                  timeout_ms, post_ok_total_ms, first_async_ms, next_async_ms,
+                                  post_ok_only_on_bare_ok, done_cb, done_user_data);
+    if (ret < 0) {
+        modem_device_free_rsp_bufs(rsp_bufs, MODEM_AT_RSP_MAX_LINE_NUM);
+        return ret;
+    }
+
+    for (int i = 0; i < ret; i++) {
+        if (rsp_bufs[i] == NULL || rsp_bufs[i][0] == '\0') continue;
+        int n = snprintf(resp_buf + offset, resp_buf_size - offset, "%s%s",
+                         (offset > 0) ? "\r\n" : "", rsp_bufs[i]);
+        if (n < 0 || (size_t)n >= resp_buf_size - offset) {
+            offset = resp_buf_size - 1;
+            break;
+        }
+        offset += (size_t)n;
+    }
+    resp_buf[offset] = '\0';
+
+    modem_device_free_rsp_bufs(rsp_bufs, MODEM_AT_RSP_MAX_LINE_NUM);
+    return (ret > 0) ? MODEM_OK : MODEM_ERR_TIMEOUT;
+}
+
 static int modem_net_ppp_recv_callback(uint8_t *p_data, uint16_t len)
 {
     LOG_SIMPLE("ppp_recv_callback: %d.\r\n", len);
@@ -1457,13 +2762,10 @@ static int modem_net_ppp_recv_callback(uint8_t *p_data, uint16_t len)
 static int modem_cmd_deal_cmd(int argc, char* argv[])
 {
     int ret = MODEM_OK, i = 0;
-    int rsp_num = 1;
-    char at_cmd[MODEM_AT_CMD_LEN_MAXIMUM] = {0};
-    char *rsp_list[MODEM_AT_RSP_MAX_LINE_NUM] = {0};
-    uint32_t timeout = 500;
+    uint32_t timeout = 2000;
 
     if (argc < 2) {
-        LOG_SIMPLE("Usage: modem <command>");
+        LOG_SIMPLE("Usage: modem <init|init_usb|init_uart|deinit|status|info|autodial|into_ppp|exit_ppp|wait_sim_ready|restart_network|AT...>");
         return -1;
     }
 
@@ -1473,7 +2775,24 @@ static int modem_cmd_deal_cmd(int argc, char* argv[])
             LOG_SIMPLE("modem init failed(ret = %d)!", ret);
             return -1;
         }
-        LOG_SIMPLE("modem init success!");
+        LOG_SIMPLE("modem init success (transport=%s)!",
+                   modem_device_is_usb_transport() ? "USB" : "UART");
+        return 0;
+    } else if (strcmp(argv[1], "init_usb") == 0) {
+        ret = modem_device_init_usb(5000);
+        if (ret != MODEM_OK) {
+            LOG_SIMPLE("modem USB init failed(ret = %d)!", ret);
+            return -1;
+        }
+        LOG_SIMPLE("modem USB init success!");
+        return 0;
+    } else if (strcmp(argv[1], "init_uart") == 0) {
+        ret = modem_device_init_uart();
+        if (ret != MODEM_OK) {
+            LOG_SIMPLE("modem UART init failed(ret = %d)!", ret);
+            return -1;
+        }
+        LOG_SIMPLE("modem UART init success!");
         return 0;
     } else if (strcmp(argv[1], "deinit") == 0) {
         ret = modem_device_deinit();
@@ -1482,6 +2801,50 @@ static int modem_cmd_deal_cmd(int argc, char* argv[])
             return -1;
         }
         LOG_SIMPLE("modem deinit success!");
+        return 0;
+    } else if (strcmp(argv[1], "status") == 0) {
+        const char *st_str = "UNINIT";
+        if (modem_state == MODEM_STATE_INIT) st_str = "INIT";
+        else if (modem_state == MODEM_STATE_PPP) st_str = "PPP";
+        else if (modem_state == MODEM_STATE_LINK_LOST) st_str = "LINK_LOST";
+        const char *tr_str = (modem_transport == MODEM_TRANSPORT_USB_AT) ? "USB_AT" :
+                             (modem_transport == MODEM_TRANSPORT_UART7)  ? "UART7"  : "NONE";
+        LOG_SIMPLE("modem state=%s transport=%s at_ready=%u at_requires_disconnect=%u",
+                   st_str, tr_str, (unsigned)modem_device_is_at_ready(),
+                   (unsigned)modem_device_at_requires_disconnect());
+        return 0;
+    } else if (strcmp(argv[1], "info") == 0) {
+        modem_info_t info;
+        memset(&info, 0, sizeof(info));
+        ret = modem_device_get_info(&info, 1);
+        if (ret != MODEM_OK) {
+            LOG_SIMPLE("modem info failed(ret = %d)!", ret);
+            return -1;
+        }
+        LOG_SIMPLE("Manufacturer: %s | Model: %s | Version: %s", info.manufacturer, info.model_name, info.version);
+        LOG_SIMPLE("Transport: %s | IMEI: %s | SIM: %s", info.transport, info.imei, info.sim_status);
+        LOG_SIMPLE("IMSI: %s | ICCID: %s | PLMN: %s | Operator: %s", info.imsi, info.iccid, info.plmn_id, info.operator);
+        LOG_SIMPLE("Net: %s | Band: %s | Duplex: %s | BW: %s | Reg: %s",
+                   info.network_type, info.band, info.duplex_mode, info.bandwidth, info.registration_status);
+        LOG_SIMPLE("LAC/TAC: %s | CellID: %s | ARFCN: %ld | PCI: %ld",
+                   info.lac, info.cell_id, (long)info.arfcn, (long)info.pci);
+        LOG_SIMPLE("CSQ: %d (lv=%d) | RSSI: %d dBm | RSRP: %ld | RSRQ: %ld | SINR: %ld",
+                   info.csq_value, info.csq_level, info.rssi,
+                   (long)info.rsrp, (long)info.rsrq, (long)info.sinr);
+        return 0;
+    } else if (strcmp(argv[1], "autodial") == 0) {
+        int en = 0, conn = 0;
+        if (argc >= 3 && strcmp(argv[2], "ensure") == 0) {
+            ret = modem_device_ensure_netdev_autodial(1);
+            LOG_SIMPLE("modem ensure autodial ret=%d", ret);
+            return (ret == MODEM_OK) ? 0 : -1;
+        }
+        ret = modem_device_get_netdev_autodial(1, &en, &conn);
+        if (ret != MODEM_OK) {
+            LOG_SIMPLE("modem get autodial failed(ret=%d)", ret);
+            return -1;
+        }
+        LOG_SIMPLE("modem QNETDEVCTL cid=1 autodial=%d connected=%d", en, conn);
         return 0;
     } else if (strcmp(argv[1], "into_ppp") == 0) {
         ret = modem_device_into_ppp(modem_net_ppp_recv_callback);
@@ -1507,49 +2870,26 @@ static int modem_cmd_deal_cmd(int argc, char* argv[])
         }
         LOG_SIMPLE("modem wait sim ready success!");
         return 0;
-    } else if (strstr(argv[1], "AT") != NULL) {
-        if (modem_state != MODEM_STATE_INIT) {
-            LOG_SIMPLE("modem is not in init state!");
+    } else if ((argv[1][0] == 'A' || argv[1][0] == 'a') &&
+               (argv[1][1] == 'T' || argv[1][1] == 't')) {
+        char resp_buf[1024] = {0};
+        if (!modem_device_is_at_ready()) {
+            LOG_SIMPLE("modem AT is not ready (state=%d, transport=%d)!", (int)modem_state, (int)modem_transport);
             return -1;
         }
         for (i = 2; i < argc - 1; i++) {
             if (strcmp(argv[i], "-t") == 0) {
-                timeout = atoi(argv[i + 1]);
-                i++;
-            } else if (strcmp(argv[i], "-r") == 0) {
-                rsp_num = atoi(argv[i + 1]);
+                timeout = (uint32_t)atoi(argv[i + 1]);
                 i++;
             }
         }
-        if (rsp_num < 1) rsp_num = 1;
-        if (rsp_num > MODEM_AT_RSP_MAX_LINE_NUM) rsp_num = MODEM_AT_RSP_MAX_LINE_NUM;
-        for (i = 0; i < rsp_num; i++) {
-            rsp_list[i] = (char *)pvPortMalloc(MODEM_AT_RSP_LEN_MAXIMUM);
-            if (rsp_list[i] == NULL) {
-                LOG_SIMPLE("malloc rsp_list[%d] failed!", i);
-                ret = MODEM_ERR_MEM;
-                goto modem_at_cmd_end;
-            }
-        }
-        snprintf(at_cmd, sizeof(at_cmd), "%s\r\n", argv[1]);
-        ret = modem_at_cmd_wait_rsp(&modem_at_handle, at_cmd, rsp_list, rsp_num, timeout);
-        if (ret < MODEM_OK) {
+        ret = modem_device_send_at(argv[1], resp_buf, sizeof(resp_buf), timeout);
+        if (ret != MODEM_OK) {
             LOG_SIMPLE("modem at failed(ret = %d)!", ret);
-            goto modem_at_cmd_end;
+            return -1;
         }
-        for (i = 0; i < ret; i++) {
-            LOG_SIMPLE("rsp[%d] = %s", i, rsp_list[i]);
-        }
-        ret = MODEM_OK;
-
-modem_at_cmd_end:
-        for (i = 0; i < rsp_num; i++) {
-            if (rsp_list[i] != NULL) {
-                vPortFree(rsp_list[i]);
-                rsp_list[i] = NULL;
-            }
-        }
-        return ret;
+        LOG_SIMPLE("%s", resp_buf);
+        return 0;
     } else if (strcmp(argv[1], "restart_network") == 0) {
         ret = modem_device_restart_network();
         if (ret != MODEM_OK) {

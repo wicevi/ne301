@@ -115,6 +115,11 @@ aicam_bool_t upload_coordinator_is_flushing(void);
  *  longer wake, but never over the cap. */
 uint32_t upload_coordinator_get_flush_budget_ms(void);
 
+/** Recommended network-ready wait timeout (ms) for uploads/drain: 60s when
+ *  cellular may be used (accommodates cold-boot + 5G/4G attach), 30s otherwise.
+ *  Callers still fast-fail immediately on SERVICE_READY_NETIF_ALL_FAILED. */
+uint32_t upload_coordinator_get_network_wait_ms(void);
+
 /** Re-read capture_upload_config_t from NVS, propagate to runtime state. */
 aicam_result_t upload_coordinator_reload_config(void);
 

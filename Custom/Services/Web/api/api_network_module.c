@@ -18,7 +18,7 @@
 #include "mm_halow_netif.h"
 #include "sl_net_netif.h"
 #include "netif_manager.h"
-#include "usb_cherry.h"
+/* #include "usb_cherry.h" */ /* USB device follow-AP bounce disabled */
 #if NETIF_WIFI_HALOW_IS_ENABLE
 #include "mmwlan.h"
 #endif
@@ -1000,12 +1000,12 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
         }
     }
 
-    /* Hotspot address changed: the USB follow-AP plan mirrors it — bounce
-     * the ud device so it re-resolves and the host re-leases. No-op when
-     * the USB device is off or in custom mode. */
+    /* USB device "ud" follow-AP bounce disabled (host UE now on USB1). */
+#if 0 /* USB device side disabled */
     if (strcmp(interface_str, "ap") == 0 && ap_addr_changed == AICAM_TRUE) {
         (void)usb_cherry_device_apply_ip_config();
     }
+#endif
 
 
     cJSON_Delete(request_json);
@@ -3212,6 +3212,9 @@ aicam_result_t network_cellular_status_handler(http_handler_context_t *ctx) {
         // Get cellular status
         communication_status_t status = communication_cellular_get_status();
         cJSON_AddStringToObject(response_json, "status", communication_status_to_string(status));
+        cJSON_AddStringToObject(response_json, "transport", communication_cellular_get_transport_name());
+        cJSON_AddStringToObject(response_json, "interface", communication_cellular_get_interface_name());
+        cJSON_AddBoolToObject(response_json, "at_requires_disconnect", communication_cellular_at_requires_disconnect());
         
         // Get IMEI
         char imei[32] = {0};
@@ -3534,30 +3537,63 @@ aicam_result_t network_cellular_info_handler(http_handler_context_t *ctx) {
     aicam_result_t result = communication_cellular_get_detail_info(&info);
     
     if (result == AICAM_OK) {
-        // Status
+        // Status & transport
         cJSON_AddStringToObject(response_json, "network_status", communication_status_to_string(info.network_status));
         cJSON_AddStringToObject(response_json, "sim_status", info.sim_status);
+        cJSON_AddStringToObject(response_json, "transport", info.transport);
+        cJSON_AddStringToObject(response_json, "interface", info.interface_name);
+        cJSON_AddBoolToObject(response_json, "at_requires_disconnect", info.at_requires_disconnect);
         
         // Device info
+        cJSON_AddStringToObject(response_json, "manufacturer", info.manufacturer);
         cJSON_AddStringToObject(response_json, "model", info.model);
         cJSON_AddStringToObject(response_json, "version", info.version);
         cJSON_AddStringToObject(response_json, "imei", info.imei);
         cJSON_AddStringToObject(response_json, "imsi", info.imsi);
         cJSON_AddStringToObject(response_json, "iccid", info.iccid);
         
-        // Network info
+        // Network & RF channel info
+        cJSON_AddStringToObject(response_json, "apn", info.apn);
         cJSON_AddStringToObject(response_json, "isp", info.isp);
         cJSON_AddStringToObject(response_json, "network_type", info.network_type);
+        cJSON_AddStringToObject(response_json, "band", info.band);
+        cJSON_AddStringToObject(response_json, "duplex_mode", info.duplex_mode);
+        cJSON_AddStringToObject(response_json, "bandwidth", info.bandwidth);
         cJSON_AddStringToObject(response_json, "register_status", info.register_status);
         cJSON_AddStringToObject(response_json, "plmn_id", info.plmn_id);
         cJSON_AddStringToObject(response_json, "lac", info.lac);
         cJSON_AddStringToObject(response_json, "cell_id", info.cell_id);
+        if (info.arfcn >= 0) {
+            cJSON_AddNumberToObject(response_json, "arfcn", info.arfcn);
+        } else {
+            cJSON_AddNullToObject(response_json, "arfcn");
+        }
+        if (info.pci >= 0) {
+            cJSON_AddNumberToObject(response_json, "pci", info.pci);
+        } else {
+            cJSON_AddNullToObject(response_json, "pci");
+        }
         
         // Signal info
         cJSON_AddNumberToObject(response_json, "signal_level", info.signal_level);
         cJSON_AddNumberToObject(response_json, "csq", info.csq);
         cJSON_AddNumberToObject(response_json, "csq_level", info.csq_level);
         cJSON_AddNumberToObject(response_json, "rssi", info.rssi);
+        if (info.rsrp > -32000) {
+            cJSON_AddNumberToObject(response_json, "rsrp", info.rsrp);
+        } else {
+            cJSON_AddNullToObject(response_json, "rsrp");
+        }
+        if (info.rsrq > -32000) {
+            cJSON_AddNumberToObject(response_json, "rsrq", info.rsrq);
+        } else {
+            cJSON_AddNullToObject(response_json, "rsrq");
+        }
+        if (info.sinr > -32000) {
+            cJSON_AddNumberToObject(response_json, "sinr", info.sinr);
+        } else {
+            cJSON_AddNullToObject(response_json, "sinr");
+        }
         
         // IPv4 info
         cJSON_AddStringToObject(response_json, "ipv4_address", info.ipv4_address);
@@ -3657,7 +3693,13 @@ aicam_result_t network_cellular_at_handler(http_handler_context_t *ctx) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Missing or invalid 'command' field");
     }
     
-    const char* command = cJSON_GetStringValue(cmd_item);
+    const char* raw_cmd = cJSON_GetStringValue(cmd_item);
+    char command[256] = {0};
+    if (!raw_cmd || raw_cmd[0] == '\0') {
+        cJSON_Delete(request_json);
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Empty 'command' field");
+    }
+    snprintf(command, sizeof(command), "%s", raw_cmd);
     
     // Optional timeout
     uint32_t timeout_ms = 5000;
@@ -3669,7 +3711,7 @@ aicam_result_t network_cellular_at_handler(http_handler_context_t *ctx) {
     cJSON_Delete(request_json);
     
     // Send AT command
-    char response_buf[512] = {0};
+    char response_buf[1536] = {0};
     aicam_result_t result = communication_cellular_send_at_command(command, response_buf, sizeof(response_buf), timeout_ms);
     
     cJSON* response_json = cJSON_CreateObject();
@@ -3692,7 +3734,8 @@ aicam_result_t network_cellular_at_handler(http_handler_context_t *ctx) {
         return api_response_success(ctx, json_string, "AT command sent successfully");
     } else {
         cJSON_free(json_string);
-        return api_response_error(ctx, API_BUSINESS_ERROR_AT_COMMAND_FAILED, "AT command failed");
+        return api_response_error(ctx, API_BUSINESS_ERROR_AT_COMMAND_FAILED,
+                                  response_buf[0] ? response_buf : "AT command failed");
     }
 }
 

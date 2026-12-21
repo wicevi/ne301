@@ -31,7 +31,9 @@
 #include "fsbl_app_common.h"
 #include "wifi.h"
 #include "netif_manager.h"
+#if 0 /* USB device side disabled */
 #include "usb_cherry.h"
+#endif
 #include "system_service.h"
 /* ==================== Helper Functions ==================== */
 
@@ -372,7 +374,9 @@ aicam_result_t device_storage_config_handler(http_handler_context_t *ctx) {
 
 /**
  * @brief GET /api/v1/device/usb - USB device status (config + runtime)
+ * @note USB device side disabled (host UE on USB1); handler kept under #if 0.
  */
+#if 0 /* USB device side disabled */
 aicam_result_t device_usb_status_handler(http_handler_context_t *ctx) {
     if (!ctx) return AICAM_ERROR_INVALID_PARAM;
 
@@ -541,6 +545,7 @@ aicam_result_t device_usb_config_handler(http_handler_context_t *ctx) {
 
     return api_response_success(ctx, json_string, "USB configuration updated");
 }
+#endif /* USB device side disabled */
 
 /**
  * @brief GET/POST /api/v1/device/stream/config - Live video stream parameters
@@ -3160,6 +3165,7 @@ static const api_route_t device_module_routes[] = {
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     },
+#if 0 /* USB device side disabled — host UE on USB1 */
     {
         .method = "GET",
         .path = API_PATH_PREFIX "/device/usb",
@@ -3174,6 +3180,7 @@ static const api_route_t device_module_routes[] = {
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     },
+#endif
     {
         .method = "GET",
         .path = API_PATH_PREFIX "/device/firmware-versions",
