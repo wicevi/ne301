@@ -150,11 +150,8 @@ const systemSettings = {
         gateway?: string;
     }) => request.post('/api/v1/system/network/halow/ip', data),
 
-    // usb (system settings: master switch + RNDIS addressing for the USB device)
+    // USB device APIs kept for usb.tsx compile; UI + firmware routes disabled
     getUsbStatusReq: (config?: { skipErrorToast?: boolean; signal?: AbortSignal }) => request.get('/api/v1/device/usb', config),
-    /** config carries optional axios options; USB-link requests pass
-     *  skipErrorToast — a network error there is often the expected outcome
-     *  (the NIC bounces while the request is in flight). */
     setUsbConfigReq: (data: {
         enabled: boolean;
         follow_ap?: boolean;

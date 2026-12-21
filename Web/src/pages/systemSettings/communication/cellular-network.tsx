@@ -261,7 +261,15 @@ export default function CellularNetworkPage() {
             setDetailsLoading(true);
             await refreshCellularReq();
             const res = await getCellularInfoReq();
-            setCellularInfo(res.data)
+            setCellularInfo(res.data);
+            const statusRes = await getCellularStatusReq();
+            setCellularStatus((prev: any) => ({
+                ...prev,
+                ...statusRes.data,
+                authentication: statusRes.data.settings?.authentication?.toString?.() ?? prev?.authentication,
+                imei: statusRes.data.imei,
+            }));
+            setAutoReconnecting(!!statusRes.data.auto_reconnecting);
         } catch (error) {
             console.error('refreshCellular', error);
         } finally {
@@ -301,16 +309,47 @@ export default function CellularNetworkPage() {
         </Dialog>
     )
 
+    const atRequiresDisconnect = cellularStatus?.at_requires_disconnect !== false;
+
+    const formatRfValue = (val: number | null | undefined, unit: string) => {
+        if (val === null || val === undefined || Number.isNaN(val) || val <= -32000) {
+            return '-';
+        }
+        return `${val} ${unit}`;
+    };
+
+    const getAtCommandTimeoutMs = (cmd: string) => {
+        const upper = cmd.trim().toUpperCase();
+        if (/^AT\+(QPING=|QIDNSGIP=|QNTP=|COPS=\?|QHTTP|QIOPEN=|QMTOPEN=|QMTCONN=|QCELLLOC)/.test(upper)) {
+            return 15000;
+        }
+        return 5000;
+    };
+
+    const shouldRefreshSettingsAfterAt = (cmd: string) => {
+        const upper = cmd.trim().toUpperCase();
+        return /^AT\+(QICSGP|CGDCONT)=.*,/.test(upper)
+            || /^AT\+COPS=(?!\?)/.test(upper)
+            || /^AT\+QCFG="ROAMSERVICE",/.test(upper);
+    };
+
     const confirmSendATCommand = async () => {
-        if (cellularStatus?.status === 'Connected') {
+        if (cellularStatus?.status === 'Connected' && atRequiresDisconnect) {
             setATSendTipOpen(true);
         } else {
             try {
                 setAtCommandLoading(true);
-                const res = await atCmdCellularReq({ command: atCommand, timeout_ms: 5000 });
+                const res = await atCmdCellularReq({ command: atCommand, timeout_ms: getAtCommandTimeoutMs(atCommand) });
                 setAtCommandsResponse(res.data.response);
-            } catch (error) {
+                if (shouldRefreshSettingsAfterAt(atCommand)) {
+                    await getCellularStatus();
+                }
+            } catch (error: any) {
                 console.error('confirmSendATCommand', error);
+                const errMsg = error?.response?.data?.message || error?.message;
+                if (errMsg) {
+                    setAtCommandsResponse(errMsg);
+                }
             } finally {
                 setAtCommandLoading(false);
             }
@@ -327,8 +366,11 @@ export default function CellularNetworkPage() {
                 imei: cellularStatusRes.data.imei,
             }));
 
-            const res = await atCmdCellularReq({ command: atCommand, timeout_ms: 5000 });
+            const res = await atCmdCellularReq({ command: atCommand, timeout_ms: getAtCommandTimeoutMs(atCommand) });
             setAtCommandsResponse(res.data.response);
+            if (shouldRefreshSettingsAfterAt(atCommand)) {
+                await getCellularStatus();
+            }
         } catch (error) {
             console.error('handleSendATCommand', error);
         } finally {
@@ -355,6 +397,11 @@ export default function CellularNetworkPage() {
                                         <SvgIcon icon="cellular" className="w-4 h-4 text-white" />
                                     </div>
                                     <p className="text-sm text-text-primary font-bold ml-2">{i18n._('sys.system_management.cellular_network')}</p>
+                                    {cellularStatus?.transport && cellularStatus.transport !== 'none' && (
+                                        <span className="ml-2 px-2 py-0.5 text-xs font-medium rounded bg-gray-200 text-text-secondary uppercase">
+                                            {cellularStatus.transport}
+                                        </span>
+                                    )}
                                 </div>
                                 <p className={`text-sm font-medium ${cellularStatus?.status === 'Connected' ? 'text-green-500' : 'text-red-500'}`}>{i18n._(`common.${cellularStatus?.status === 'Connected' ? 'connected' : 'disconnected'}`)}</p>
                             </div>
@@ -495,7 +542,14 @@ export default function CellularNetworkPage() {
                     </div>
 
                     <div className="mt-6">
-                        <p className="text-sm font-bold mb-2">{i18n._('sys.system_management.at_commands')}</p>
+                        <div className="flex items-center justify-between mb-2">
+                            <p className="text-sm font-bold">{i18n._('sys.system_management.at_commands')}</p>
+                            {!atRequiresDisconnect && (
+                                <span className="text-xs text-text-secondary">
+                                    {i18n._('sys.system_management.at_usb_no_disconnect_hint')}
+                                </span>
+                            )}
+                        </div>
                         <div className="flex flex-col gap-2 bg-gray-100 p-4 rounded-lg">
                             <div className="flex justify-between gap-2 flex-1 pr-0">
                                 <Input placeholder={i18n._('sys.system_management.at_commands_placeholder')} className="bg-white" onChange={(e) => setAtCommand((e.target as HTMLInputElement).value)} value={atCommand} />
@@ -534,112 +588,162 @@ export default function CellularNetworkPage() {
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">SIM status</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_transport')}</Label>
+                                    <p>{cellularInfo?.transport || '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_sim_status')}</Label>
                                     <p>{cellularInfo?.sim_status || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">model</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_manufacturer')}</Label>
+                                    <p>{cellularInfo?.manufacturer || '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_model')}</Label>
                                     <p>{cellularInfo?.model || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">register status</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.register_status')}</Label>
                                     <p>{cellularInfo?.register_status || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">version</Label>
-                                    <p>{cellularInfo?.version || '-'}</p>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.version')}</Label>
+                                    <p className="text-right break-all ml-4">{cellularInfo?.version || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">imei</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.imei')}</Label>
                                     <p>{cellularInfo?.imei || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">isp</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_operator')}</Label>
                                     <p>{cellularInfo?.isp || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">network type</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.apn')}</Label>
+                                    <p>{cellularInfo?.apn || '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.network_type')}</Label>
                                     <p>{cellularInfo?.network_type || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">plmn id</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_band')}</Label>
+                                    <p>{cellularInfo?.band || '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_duplex_mode')}</Label>
+                                    <p>{cellularInfo?.duplex_mode || '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_bandwidth')}</Label>
+                                    <p>{cellularInfo?.bandwidth || '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_arfcn')}</Label>
+                                    <p>{cellularInfo?.arfcn !== null && cellularInfo?.arfcn !== undefined && cellularInfo.arfcn >= 0 ? cellularInfo.arfcn : '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_pci')}</Label>
+                                    <p>{cellularInfo?.pci !== null && cellularInfo?.pci !== undefined && cellularInfo.pci >= 0 ? cellularInfo.pci : '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.plmn_id')}</Label>
                                     <p>{cellularInfo?.plmn_id || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">lac</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_lac')}</Label>
                                     <p>{cellularInfo?.lac || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">cell id</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_cell_id')}</Label>
                                     <p>{cellularInfo?.cell_id || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">signal level</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.signal_level')}</Label>
                                     <p>{cellularInfo?.signal_level ?? '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">csq</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_rsrp')}</Label>
+                                    <p>{formatRfValue(cellularInfo?.rsrp, 'dBm')}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_rsrq')}</Label>
+                                    <p>{formatRfValue(cellularInfo?.rsrq, 'dB')}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.cellular_sinr')}</Label>
+                                    <p>{formatRfValue(cellularInfo?.sinr, 'dB')}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">{i18n._('sys.system_management.rssi')}</Label>
+                                    <p>{cellularInfo?.rssi !== null && cellularInfo?.rssi !== undefined && cellularInfo.rssi > -113 ? `${cellularInfo.rssi} dBm` : '-'}</p>
+                                </div>
+                                <Separator />
+                                <div className="flex justify-between my-2">
+                                    <Label className="text-sm text-text-primary shrink-0">CSQ</Label>
                                     <p>{cellularInfo?.csq ?? '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">csq level</Label>
-                                    <p>{cellularInfo?.csq_level ?? '-'}</p>
-                                </div>
-                                <Separator />
-                                <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">rssi</Label>
-                                    <p>{cellularInfo?.rssi ?? '-'}</p>
-                                </div>
-                                <Separator />
-                                <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">iccid</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">ICCID</Label>
                                     <p>{cellularInfo?.iccid || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">imsi</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IMSI</Label>
                                     <p>{cellularInfo?.imsi || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">ipv4 address</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IPv4 {i18n._('sys.system_management.ip_address')}</Label>
                                     <p>{cellularInfo?.ipv4_address || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">ipv4 gateway</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IPv4 {i18n._('sys.system_management.gateway')}</Label>
                                     <p>{cellularInfo?.ipv4_gateway || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">ipv4 dns</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IPv4 DNS</Label>
                                     <p>{cellularInfo?.ipv4_dns || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">ipv6 address</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IPv6 {i18n._('sys.system_management.ip_address')}</Label>
                                     <p>{cellularInfo?.ipv6_address || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">ipv6 gateway</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IPv6 {i18n._('sys.system_management.gateway')}</Label>
                                     <p>{cellularInfo?.ipv6_gateway || '-'}</p>
                                 </div>
                                 <Separator />
                                 <div className="flex justify-between my-2">
-                                    <Label className="text-sm text-text-primary shrink-0">ipv6 dns</Label>
+                                    <Label className="text-sm text-text-primary shrink-0">IPv6 DNS</Label>
                                     <p>{cellularInfo?.ipv6_dns || '-'}</p>
                                 </div>
                             </div>

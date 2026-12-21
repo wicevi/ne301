@@ -1,3 +1,8 @@
+/**
+ * USB device settings UI — DISABLED (not mounted).
+ * Host UE RNDIS now uses USB1; device-side CDC/RNDIS "ud" is commented out.
+ * Re-enable by restoring <UsbSettings /> in device-password.tsx.
+ */
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { useLingui } from '@lingui/react';
 import { Label } from '@/components/ui/label';
