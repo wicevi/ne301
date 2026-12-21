@@ -695,10 +695,9 @@ static int battery_get_value(void)
     uint8_t rate = 0;
     uint32_t voltage = 0;
 
-    pwr_manager_acquire(g_battery.pwr_handle);
-    osDelay(100);
+    /* TEMP: PWR_BAT_DET_NAME is kept continuously ON in battery_init() while
+     * USB1 cellular temporarily shares BAT_PWR; avoid per-sample power cycling. */
     ADC_get_value(&voltage, 2);
-    pwr_manager_release(g_battery.pwr_handle);
 
     voltage *= 4;
     // LOG_SIMPLE("batv: %ld \r\n",voltage);
@@ -735,6 +734,9 @@ static int battery_init(void *priv)
 {
     misc_t *battery = (misc_t *)priv;
     battery->pwr_handle = pwr_manager_get_handle(PWR_BAT_DET_NAME);
+    /* TEMP: keep BAT_PWR continuously ON during runtime (released in battery_deinit)
+     * so periodic battery ADC sampling does not power-cycle the USB cellular module. */
+    pwr_manager_acquire(battery->pwr_handle);
     MX_ADC2_Init();
     battery->type = MISC_TYPE_ADC;
     battery->mtx_id = osMutexNew(NULL);
