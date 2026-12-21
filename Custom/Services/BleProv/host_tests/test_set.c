@@ -52,6 +52,7 @@ static const char *const k_invalid[] = {
     "{\"mqtt\":{\"enable\":true,\"host\":\"h\"}}",
     "{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":0}}",
     "{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":65536}}",
+    "{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":1e30}}",
     "{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":\"1883\"}}",
     "{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":1883.5}}",
     "{\"mqtt\":{\"enable\":\"yes\",\"host\":\"h\",\"port\":1883}}",
@@ -130,7 +131,7 @@ static void stores_every_section_of_one_request(void)
           "call 0 is '%s'", fake_call(0));
     CHECK(fake_call_count("store_cellular") == 1 && fake_call_count("set_network_config") == 1, ctx,
           "cellular and halow are stored");
-    CHECK(fake_call_count("nvs_write bleprov_eth") == 1 && fake_call_count("set_preferred_type 1") == 1, ctx,
+    CHECK(fake_call_count("set_poe_config") == 1 && fake_call_count("set_preferred_type 1") == 1, ctx,
           "ethernet and comm are stored");
     CHECK(fake_call_count("set_mqtt_config") == 1 && fake_call_count("set_webhook_config") == 1, ctx,
           "mqtt and webhook are stored");
@@ -397,6 +398,54 @@ static void accepts_tls_once_the_device_holds_a_certificate(void)
     expect_ok(&call, ctx);
     call_free(&call);
     CHECK(fake.mqtt.base_config.ca_cert_path[0] != '\0', ctx, "the certificate stays stored with tls on");
+
+    // Omitting tls must preserve an existing CA certificate uploaded via WebUI
+    call = set_call("{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":8883}}", ctx);
+    expect_ok(&call, ctx);
+    call_free(&call);
+    CHECK(fake.mqtt.base_config.ca_cert_path[0] != '\0', ctx, "omitting tls preserves the existing CA certificate");
+
+    // Explicitly setting tls=false clears the CA certificate
+    call = set_call("{\"mqtt\":{\"enable\":true,\"host\":\"h\",\"port\":1883,\"tls\":false}}", ctx);
+    expect_ok(&call, ctx);
+    call_free(&call);
+    CHECK(fake.mqtt.base_config.ca_cert_path[0] == '\0', ctx, "explicit tls=false clears the CA certificate");
+}
+
+static void preserves_unrelated_fields_and_allows_clearing_webhook_secret(void)
+{
+    const char *ctx = "preserve & clear";
+    config_call_t call;
+
+    // Webhook: set secret -> omit secret preserves it -> explicit "" clears it and resets auth_type
+    call = set_call("{\"webhook\":{\"enable\":true,\"url\":\"https://x\",\"secret\":\"whsec_1\"}}", ctx);
+    expect_ok(&call, ctx);
+    call_free(&call);
+    CHECK(strcmp(fake.webhook.secret, "whsec_1") == 0 && strcmp(fake.webhook.auth_type, "bearer") == 0, ctx,
+          "webhook secret and bearer auth stored");
+
+    call = set_call("{\"webhook\":{\"enable\":true,\"url\":\"https://y\"}}", ctx);
+    expect_ok(&call, ctx);
+    call_free(&call);
+    CHECK(strcmp(fake.webhook.secret, "whsec_1") == 0 && strcmp(fake.webhook.auth_type, "bearer") == 0, ctx,
+          "omitting webhook.secret preserves existing secret");
+
+    call = set_call("{\"webhook\":{\"enable\":true,\"url\":\"https://y\",\"secret\":\"\"}}", ctx);
+    expect_ok(&call, ctx);
+    call_free(&call);
+    CHECK(fake.webhook.secret[0] == '\0' && strcmp(fake.webhook.auth_type, "none") == 0, ctx,
+          "explicit empty webhook.secret clears secret and resets auth_type to none");
+
+#if NETIF_4G_CAT1_IS_ENABLE
+    // Cellular: operator and plmn outside CT-Prov must survive config.set
+    fake.cellular.operator = 2;
+    fake_copy_text(fake.cellular.plmn, sizeof(fake.cellular.plmn), "46001");
+    call = set_call("{\"cellular\":{\"apn\":\"cmiot.iot\"}}", ctx);
+    expect_ok(&call, ctx);
+    call_free(&call);
+    CHECK(fake.cellular.operator == 2 && strcmp(fake.cellular.plmn, "46001") == 0, ctx,
+          "cellular operator and plmn preserved across config.set");
+#endif
 }
 
 static void reports_storage_failures(void)
@@ -418,7 +467,7 @@ static void reports_storage_failures(void)
 
 #if NETIF_ETH_WAN_IS_ENABLE
     fake.fail_code = AICAM_ERROR_INVALID_PARAM;
-    fake_copy_text(fake.fail_token, sizeof(fake.fail_token), "nvs_write");
+    fake_copy_text(fake.fail_token, sizeof(fake.fail_token), "set_poe_config");
     call = set_call("{\"ethernet\":" PAYLOAD_ETH_STATIC "}", ctx);
     expect_error(&call, CTPROV_ERR_STORAGE_FAILED, ctx);
     call_free(&call);
@@ -516,6 +565,8 @@ void test_set(void)
     accepts_the_documented_boundaries();
     fake_reset();
     accepts_tls_once_the_device_holds_a_certificate();
+    fake_reset();
+    preserves_unrelated_fields_and_allows_clearing_webhook_secret();
     fake_reset();
     reports_storage_failures();
     fake_reset();

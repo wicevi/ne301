@@ -52,8 +52,12 @@ build_and_run() {
     # coverage data of an earlier run would be refused by the new objects
     [ "${COVERAGE:-0}" = "1" ] && rm -f "$dir"/*.gcda
     for src in "$@"; do
+        local src_flags=""
+        if [ "$(basename "$src")" = "cJSON.c" ]; then
+            src_flags="-Wno-deprecated-declarations"
+        fi
         # shellcheck disable=SC2086
-        "$CC" $CFLAGS $extra "$src" $INC -c -o "$dir/$(basename "${src%.c}").o" || return
+        "$CC" $CFLAGS $extra $src_flags "$src" $INC -c -o "$dir/$(basename "${src%.c}").o" || return
         objects="$objects $dir/$(basename "${src%.c}").o"
     done
     # shellcheck disable=SC2086

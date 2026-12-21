@@ -171,6 +171,7 @@ static cJSON *run_request_ex(const char *text, const char *ctx, ct_prov_err_t fa
                              const char *fail_message, bool drop_scan_and_set)
 {
     uint16_t len;
+    uint8_t kind = 0;
 
     frame_reset();
     s_record.fail_code = fail_code;
@@ -181,9 +182,18 @@ static cJSON *run_request_ex(const char *text, const char *ctx, ct_prov_err_t fa
         s_backend.config_set = NULL;
     }
     len = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)text,
-                                   (uint16_t)strlen(text), s_out, OUT_CAP);
+                                   (uint16_t)strlen(text), s_out, OUT_CAP, &kind);
     CHECK(len > 0, ctx, "response must render");
-    return len > 0 ? parse_response(s_out, len, ctx) : NULL;
+    if (len > 0) {
+        cJSON *parsed = parse_response(s_out, len, ctx);
+        if (parsed != NULL) {
+            bool is_event = (cJSON_GetObjectItemCaseSensitive(parsed, "event") != NULL);
+            CHECK(kind == (is_event ? CTPROV_PACKET_EVENT : CTPROV_PACKET_RESPONSE), ctx,
+                  "packet kind 0x%02X must match envelope type", kind);
+        }
+        return parsed;
+    }
+    return NULL;
 }
 
 static cJSON *run_request(const char *text, const char *ctx)
@@ -340,9 +350,11 @@ static void test_invalid_vectors_render_error_events(void)
         if (v->valid) {
             continue;
         }
+        uint8_t kind = 0;
         uint16_t len = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)v->json_text,
-                                                (uint16_t)strlen(v->json_text), s_out, OUT_CAP);
+                                                (uint16_t)strlen(v->json_text), s_out, OUT_CAP, &kind);
         CHECK(len > 0, v->id, "protocol error event must render");
+        CHECK(kind == CTPROV_PACKET_EVENT, v->id, "protocol error must report EVENT packet kind");
         cJSON *resp = len > 0 ? parse_response(s_out, len, v->id) : NULL;
         if (resp != NULL) {
             check_error_event(resp, seq, v->id);
@@ -491,9 +503,11 @@ static void test_bad_shapes_render_error_events(void)
 
     frame_reset();
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t kind = 0;
         uint16_t len = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)cases[i],
-                                                (uint16_t)strlen(cases[i]), s_out, OUT_CAP);
+                                                (uint16_t)strlen(cases[i]), s_out, OUT_CAP, &kind);
         CHECK(len > 0, "bad-shapes", "case %zu must render an event", i);
+        CHECK(kind == CTPROV_PACKET_EVENT, "bad-shapes", "case %zu must report EVENT packet kind", i);
         cJSON *resp = len > 0 ? parse_response(s_out, len, "bad-shapes") : NULL;
         if (resp != NULL) {
             check_error_event(resp, (double)i, "bad-shapes");
@@ -542,10 +556,12 @@ static void test_deep_nesting_is_refused_before_parsing(void)
     used += (size_t)snprintf(deep + used, sizeof(deep) - used, "}}}");
 
     frame_reset();
+    uint8_t kind = 0;
     uint16_t len = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)deep, (uint16_t)used, s_out,
-                                            OUT_CAP);
+                                            OUT_CAP, &kind);
 
     CHECK(len > 0, "deep nesting", "an answer must render");
+    CHECK(kind == CTPROV_PACKET_EVENT, "deep nesting", "deep nesting error must report EVENT packet kind");
     cJSON *resp = len > 0 ? parse_response(s_out, len, "deep nesting") : NULL;
 
     if (resp != NULL) {
@@ -705,7 +721,7 @@ static void test_output_capacity_contract(void)
 
     frame_reset();
     uint16_t len = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)req,
-                                            (uint16_t)strlen(req), s_out, OUT_CAP);
+                                            (uint16_t)strlen(req), s_out, OUT_CAP, NULL);
     CHECK(len > 0 && len < OUT_CAP - 1, "out-cap", "response must render");
     if (len == 0 || len >= OUT_CAP - 1) {
         frame_reset();
@@ -717,13 +733,13 @@ static void test_output_capacity_contract(void)
 
     memset(s_out, 0xA5, sizeof(s_out));
     uint16_t exact = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)req,
-                                              (uint16_t)strlen(req), s_out, len);
+                                              (uint16_t)strlen(req), s_out, len, NULL);
     CHECK(exact == len, "out-cap", "a cap exactly equal to the length must work");
     CHECK(s_out[len] == 0xA5, "out-cap", "nothing may be written beyond out_cap");
 
     memset(s_out, 0xA5, sizeof(s_out));
     uint16_t tight = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)req,
-                                              (uint16_t)strlen(req), s_out, (uint16_t)(len - 1));
+                                              (uint16_t)strlen(req), s_out, (uint16_t)(len - 1), NULL);
     CHECK(tight > 0, "out-cap", "the INTERNAL_ERROR fallback must fit");
     cJSON *resp = tight > 0 ? parse_response(s_out, tight, "out-cap") : NULL;
     if (resp != NULL) {
@@ -735,7 +751,7 @@ static void test_output_capacity_contract(void)
           "the fallback must not write beyond what it returns");
 
     uint16_t none = ct_prov_dispatch_request(&s_session, &s_backend, (const uint8_t *)req,
-                                             (uint16_t)strlen(req), s_out, 8);
+                                             (uint16_t)strlen(req), s_out, 8, NULL);
     CHECK(none == 0, "out-cap", "when even the fallback does not fit the return must be 0");
     frame_reset();
 }

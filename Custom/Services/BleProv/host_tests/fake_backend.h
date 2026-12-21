@@ -37,11 +37,12 @@ typedef struct {
     network_scan_result_t known_networks[FAKE_KNOWN_NETWORKS_MAX];
     uint32_t known_network_count;
 
-    // json_config: network service (HaLow part) and the netif manager
+    // json_config: network service (HaLow & PoE parts) and the netif manager
     char halow_ssid[32];
     char halow_password[64];
     uint32_t halow_security;
     char halow_country_code[NETIF_HALOW_COUNTRY_CODE_LEN];
+    poe_config_persist_t poe;
     netif_config_t eth_cfg;
 
     // json_config: services

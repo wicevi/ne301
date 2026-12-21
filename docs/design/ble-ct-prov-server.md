@@ -102,10 +102,10 @@ device is advertised only when it already has that form; otherwise the name is
 derived from the last six hex digits of the device MAC. Advertisement, Scan
 Response, META and `device.info` all carry the same name.
 
-**A factory reset stops the server first**, then drops the Ethernet settings
-it stores in a record of their own. It waits up to a second for the worker
-thread to leave, so that no request in flight stores them again before the
-restart. The pairing keys are kept (see below).
+**A factory reset stops the server first** (and waits for both the service
+worker and any in-flight config apply to finish) before restoring
+`json_config_mgr` (which also owns Ethernet/PoE settings) and purging any
+legacy private NVS key. The pairing keys are kept (see below).
 
 ## Pairing
 
@@ -132,8 +132,8 @@ and devices) before it can connect again.
 | Nesting depth of a request | 8 levels |
 | One attribute value | 240 bytes |
 | Reassembly timeout | 3 seconds, checked every 2 seconds |
-| Queued writes | 8 |
-| Scan page / snapshot | 24 / 64 networks |
+| Queued events (HAL / service) | 20 |
+| Scan page / snapshot | up to 24 networks (3500 B budget) / 64 networks |
 | Stored bonds | 4 |
 | Window, at most | 30 minutes after the double click |
 
@@ -151,9 +151,9 @@ reference. The server differs in these points:
 3. **Text fields end one byte under the schema limits** where they are copied
    into the fixed buffers of a service configuration: `mqtt.host`,
    `client_id`, `username`, `password`, `topic`, `webhook.url` and
-   `webhook.secret`. Two fields are shorter still because their buffers belong
-   to other services: `cellular.apn` takes 31 bytes (schema: 64) and
-   `halow.ssid` 31 (schema: 32).
+   `webhook.secret`. Three fields are shorter because their buffers belong
+   to other services: `wifi.ssid` takes 31 bytes (schema: 32), `cellular.apn`
+   takes 31 bytes (schema: 64) and `halow.ssid` takes 31 (schema: 32).
 4. **`mqtt.tls` needs a CA certificate** on the device (uploaded on the web
    UI); without one the request is refused with `INVALID_ARGUMENT`.
 5. **`cellular.apn` may be omitted.**

@@ -239,20 +239,24 @@ static void rejoins_the_client_link(void)
 {
     const char *ctx = "scan rejoin";
 
-    // the link is up: nothing to do
-    fake.sta_connected = true;
+    // ble_prov_config_scan() must NOT block on synchronous STA rejoin:
+    // clients have a scan timeout and usually submit config.set right after.
+    fake.sta_connected = false;
     fake_copy_text(fake.sta_ssid, sizeof(fake.sta_ssid), "Office");
     config_call_t call = scan_call("wifi", "");
 
     expect_ok(&call, ctx);
     call_free(&call);
+    CHECK(fake_call_count("apply_wifi") == 0, ctx, "scan returns immediately without blocking on STA rejoin");
+
+    // When the session closes without saving new Wi-Fi, ble_prov_config_scan_rejoin()
+    // restores the client link asynchronously on the apply thread.
+    fake.sta_connected = true;
+    ble_prov_config_scan_rejoin();
     CHECK(fake_call_count("apply_wifi") == 0, ctx, "a connected client link is left alone");
 
-    // the sweep's restore can leave it down: rejoin with the stored network
     fake.sta_connected = false;
-    call = scan_call("wifi", "");
-    expect_ok(&call, ctx);
-    call_free(&call);
+    ble_prov_config_scan_rejoin();
     CHECK(fake_call_count("apply_wifi") == 1 && call_index("apply_wifi ssid=Office bssid=-") != UINT32_MAX, ctx,
           "the stored network is rejoined");
 
@@ -260,12 +264,46 @@ static void rejoins_the_client_link(void)
     fake.fail_code = AICAM_ERROR_TIMEOUT;
     fake_copy_text(fake.fail_token, sizeof(fake.fail_token), "apply_wifi");
     fake.sta_connected = false;
-    call = scan_call("wifi", "");
-    expect_ok(&call, ctx);
-    call_free(&call);
+    ble_prov_config_scan_rejoin();
     CHECK(fake_call_count("apply_wifi") == 3 && fake_call_count("stop_interface ap") == 1 &&
               fake_call_count("start_interface ap") == 1,
           ctx, "the failed join is retried without the AP");
+}
+
+static void caps_page_byte_budget_for_escaped_ssids(void)
+{
+    const char *ctx = "scan byte budget";
+
+    // 24 SSIDs packed with control chars (each expands to \u00XX -> 6 bytes in JSON)
+    for (uint32_t i = 0; i < 24; i++) {
+        char ssid[32];
+        memset(ssid, 0x01, 28);
+        ssid[28] = (char)('A' + i);
+        ssid[29] = '\0';
+        fake_copy_text(fake.scan_results[i].ssid, sizeof(fake.scan_results[i].ssid), ssid);
+        fake.scan_results[i].rssi = -40 - (int32_t)i;
+        fake.scan_results[i].channel = 1;
+    }
+    fake.scan_count = 24;
+
+    uint32_t seen = 0;
+    char cursor[16] = "";
+    for (int pages = 0; pages < 10; pages++) {
+        config_call_t call = scan_call("wifi", cursor);
+        expect_ok(&call, ctx);
+        char *printed = harness_json_print(call.data, ctx);
+        CHECK(printed != NULL && strlen(printed) < 3800, ctx, "page %d fits under MTU=23 limit (%zu bytes)", pages,
+              printed != NULL ? strlen(printed) : 0);
+        cJSON_free(printed);
+        seen += (uint32_t)cJSON_GetArraySize(item_of(call.data, "items"));
+        bool more = cJSON_IsTrue(item_of(call.data, "more"));
+        fake_copy_text(cursor, sizeof(cursor), call_string(&call, "cursor"));
+        call_free(&call);
+        if (!more) {
+            break;
+        }
+    }
+    CHECK(seen == 24, ctx, "all 24 escaped SSIDs delivered across pages (got %u)", seen);
 }
 
 static void agrees_with_the_golden_shape(void)
@@ -303,6 +341,8 @@ void test_scan(void)
     reports_failures();
     fresh_device();
     rejoins_the_client_link();
+    fresh_device();
+    caps_page_byte_budget_for_escaped_ssids();
     fresh_device();
     agrees_with_the_golden_shape();
 }

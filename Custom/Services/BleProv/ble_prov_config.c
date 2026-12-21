@@ -28,22 +28,11 @@
 #define SEC_ETHERNET  (1u << 6)
 
 #define BLE_PROV_SCAN_PAGE_SIZE       24
+#define BLE_PROV_SCAN_PAGE_BYTE_BUDGET 3500U   ///< safely under 4096 B and MTU=23 255-frag cap (3825 B)
 #define BLE_PROV_SCAN_SNAPSHOT_MAX    MAX_SCAN_RESULTS
 #define BLE_PROV_ANY_BSSID_TEXT       "00:00:00:00:00:00"
 #define BLE_PROV_MQTT_CLIENT_ID_AUTO  "AICAM-000000"        // sentinel: derived from the device MAC
-
-// Ethernet/PoE IP mode: the W5500 netif keeps its configuration in RAM with
-// compiled-in defaults, so the provisioning owns the persistence (NVS) and
-// re-applies it on boot and on config.set.
-#define BLE_PROV_ETH_NVS_KEY          "bleprov_eth"
-#define BLE_PROV_ETH_MAGIC            0x45544831             // "ETH1"
-typedef struct {
-    uint32_t magic;
-    uint8_t static_ip;                // 0: DHCP (the W5500 default), 1: static
-    uint8_t ip[4];
-    uint8_t gw[4];
-    uint8_t mask[4];
-} ble_prov_eth_store_t;
+#define BLE_PROV_ETH_LEGACY_NVS_KEY   "bleprov_eth"         // legacy key purged on factory reset
 
 /// @brief One bit per network in a set of networks: 1 << communication_type_t
 #define NETWORK_BIT(type) ((uint32_t)1u << (type))
@@ -72,6 +61,7 @@ typedef struct {
         char client_id[64];
         char username[64];
         char password[128];
+        bool has_tls;
         bool tls;
         char topic[MAX_TOPIC_LENGTH];
         uint8_t qos;
@@ -222,11 +212,12 @@ static ct_prov_err_t get_int(const cJSON *section, const char *field, const char
         return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "%s.%s must be an integer", name, field);
     }
     number = cJSON_GetNumberValue(item);
+    // Reject NaN and out-of-range values BEFORE casting to long to avoid UB.
+    if (!(number >= (double)min && number <= (double)max)) {
+        return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "%s.%s must be %ld..%ld", name, field, min, max);
+    }
     if (number != (double)(long)number) {
         return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "%s.%s must not be a float", name, field);
-    }
-    if (number < (double)min || number > (double)max) {
-        return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "%s.%s must be %ld..%ld", name, field, min, max);
     }
     *out = (long)number;
     return CTPROV_OK;
@@ -543,7 +534,7 @@ static aicam_result_t wifi_join(const char *ssid, const char *bssid)
 ///        restore uses the plain netif up, which skips the AP/STA channel
 ///        alignment and can leave the client link down; the join path used
 ///        by config.set's apply handles the channels and is proven.
-static void scan_rejoin_sta(void)
+void ble_prov_config_scan_rejoin(void)
 {
     netif_config_t config;
 
@@ -563,6 +554,28 @@ static void scan_rejoin_sta(void)
 void ble_prov_config_set_applying(bool applying)
 {
     g_applying = applying;
+}
+
+bool ble_prov_config_is_applying(void)
+{
+    return g_applying;
+}
+
+/// @brief Worst-case JSON-escaped length of a string (without surrounding quotes)
+static size_t json_escaped_len(const char *text)
+{
+    size_t len = 0;
+
+    for (const unsigned char *p = (const unsigned char *)text; *p != '\0'; p++) {
+        if (*p == '"' || *p == '\\' || *p == '\b' || *p == '\f' || *p == '\n' || *p == '\r' || *p == '\t') {
+            len += 2;
+        } else if (*p < 0x20U) {
+            len += 6;   // \u00XX
+        } else {
+            len += 1;
+        }
+    }
+    return len;
 }
 
 /// @brief One entry per SSID (strongest AP), strongest first
@@ -645,7 +658,10 @@ void ble_prov_config_scan(const char *section, const char *cursor, cJSON *data, 
             return;
         }
         // Synchronous: pauses the AP and STA links for the ~10 s channel
-        // sweep, then restores them (the client's scan timeout is 20 s).
+        // sweep, then returns the scan results immediately. STA rejoin (if the
+        // user cancels without configuring Wi-Fi) is deferred asynchronously
+        // via ble_prov_config_scan_rejoin() so the scan response never races
+        // the client timeout.
         ret = communication_start_network_scan(NULL);
         if (ret == AICAM_OK) {
             communication_get_scan_results(results, MAX_SCAN_RESULTS, &count);
@@ -656,14 +672,18 @@ void ble_prov_config_scan(const char *section, const char *cursor, cJSON *data, 
             fail(result, CTPROV_ERR_INTERNAL_ERROR, "network scan failed (%d)", (int)ret);
             return;
         }
-        // The sweep's restore can leave the STA link down (channel
-        // alignment): bring it back before the client configures Wi-Fi
-        scan_rejoin_sta();
     }
 
-    end = start + BLE_PROV_SCAN_PAGE_SIZE;
-    if (end > g_scan_count) {
-        end = g_scan_count;
+    end = start;
+    size_t est_bytes = 0;
+    while (end < g_scan_count && (end - start) < BLE_PROV_SCAN_PAGE_SIZE) {
+        // {"network_id":"...","display_name":"...","signal":-100,"channel":165},
+        size_t item_bytes = 72U + 2U * json_escaped_len(g_scan_items[end].ssid);
+        if (end > start && (est_bytes + item_bytes) > BLE_PROV_SCAN_PAGE_BYTE_BUDGET) {
+            break;
+        }
+        est_bytes += item_bytes;
+        end++;
     }
     cJSON_AddStringToObject(data, "section", "wifi");
     items = cJSON_AddArrayToObject(data, "items");
@@ -725,7 +745,15 @@ static ct_prov_err_t validate_cellular(const cJSON *section, ct_prov_result_t *r
     bool roaming = false;
     ct_prov_err_t err;
 
-    memset(settings, 0, sizeof(*settings));
+    // Pre-load existing settings so fields outside CT-Prov (e.g. operator/plmn)
+    // are preserved while CT-Prov-owned fields are replaced as a whole.
+    if (communication_cellular_get_settings(settings) != AICAM_OK) {
+        memset(settings, 0, sizeof(*settings));
+    }
+    settings->apn[0]         = '\0';
+    settings->username[0]    = '\0';
+    settings->password[0]    = '\0';
+    settings->pin_code[0]    = '\0';
     settings->authentication = CELLULAR_AUTH_NONE;
     settings->enable_roaming = AICAM_FALSE;
 
@@ -889,6 +917,8 @@ static ct_prov_err_t validate_mqtt(const cJSON *section, ct_prov_result_t *resul
     err = get_string(section, "password", "mqtt", g_plan.mqtt.password, sizeof(g_plan.mqtt.password), false,
                      sizeof(g_plan.mqtt.password) - 1, result);
     if (err != CTPROV_OK) return err;
+    const cJSON *tls_item = cJSON_GetObjectItemCaseSensitive(section, "tls");
+    g_plan.mqtt.has_tls = (tls_item != NULL && !cJSON_IsNull(tls_item));
     err = get_bool(section, "tls", "mqtt", false, &g_plan.mqtt.tls, result);
     if (err != CTPROV_OK) return err;
     err = get_string(section, "topic", "mqtt", g_plan.mqtt.topic, sizeof(g_plan.mqtt.topic), false,
@@ -930,7 +960,8 @@ static ct_prov_err_t validate_webhook(const cJSON *section, ct_prov_result_t *re
     err = get_string(section, "url", "webhook", g_plan.webhook.url, sizeof(g_plan.webhook.url), true,
                      sizeof(g_plan.webhook.url) - 1, result);
     if (err != CTPROV_OK) return err;
-    g_plan.webhook.has_secret = false;
+    const cJSON *secret_item = cJSON_GetObjectItemCaseSensitive(section, "secret");
+    g_plan.webhook.has_secret = (secret_item != NULL && !cJSON_IsNull(secret_item));
     err = get_string(section, "secret", "webhook", g_plan.webhook.secret, sizeof(g_plan.webhook.secret), false,
                      sizeof(g_plan.webhook.secret) - 1, result);
     if (err != CTPROV_OK) return err;
@@ -938,82 +969,40 @@ static ct_prov_err_t validate_webhook(const cJSON *section, ct_prov_result_t *re
     if (strncmp(g_plan.webhook.url, "http://", 7) != 0 && strncmp(g_plan.webhook.url, "https://", 8) != 0) {
         return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "webhook.url must be an http:// or https:// URI");
     }
-    g_plan.webhook.has_secret = (g_plan.webhook.secret[0] != '\0');
     g_plan.sections |= SEC_WEBHOOK;
     return CTPROV_OK;
 }
 
 // ==================== config.set: persistence ====================
 
-/// @brief Push an IP mode into the W5500 netif (down -> config -> up if it was up)
-static aicam_result_t eth_apply_config(bool static_ip, const uint8_t ip[4], const uint8_t gw[4], const uint8_t mask[4])
-{
-    netif_config_t *cfg = (netif_config_t *)buffer_calloc(1, sizeof(*cfg));
-    aicam_result_t ret;
-
-    if (cfg == NULL) {
-        return AICAM_ERROR_NO_MEMORY;
-    }
-    ret = nm_get_netif_cfg(NETIF_NAME_ETH_WAN, cfg);
-    if (ret == AICAM_OK) {
-        cfg->ip_mode = static_ip ? NETIF_IP_MODE_STATIC : NETIF_IP_MODE_DHCP;
-        if (static_ip) {
-            memcpy(cfg->ip_addr, ip, 4);
-            memcpy(cfg->gw, gw, 4);
-            memcpy(cfg->netmask, mask, 4);
-        }
-        ret = nm_set_netif_cfg(NETIF_NAME_ETH_WAN, cfg);
-    }
-    buffer_free(cfg);
-    return ret;
-}
-
 static aicam_result_t persist_ethernet(void)
 {
-    ble_prov_eth_store_t store;
+    poe_config_persist_t *poe = (poe_config_persist_t *)buffer_calloc(1, sizeof(*poe));
     aicam_result_t ret;
 
-    memset(&store, 0, sizeof(store));
-    store.magic     = BLE_PROV_ETH_MAGIC;
-    store.static_ip = g_plan.ethernet.static_ip ? 1 : 0;
-    ipv4_text_to_bytes(g_plan.ethernet.ip, store.ip);
-    ipv4_text_to_bytes(g_plan.ethernet.gateway, store.gw);
-    ipv4_text_to_bytes(g_plan.ethernet.netmask, store.mask);
-    // storage_nvs_write() returns the number of bytes written, a negative
-    // errno on failure
-    ret = storage_nvs_write(NVS_USER, BLE_PROV_ETH_NVS_KEY, &store, sizeof(store));
-    return (ret < 0) ? ret : AICAM_OK;
-}
-
-/// @brief Restore the Ethernet/PoE IP mode at boot: the W5500 netif starts
-///        from its compiled-in defaults (DHCP), the stored mode is applied
-///        once the service layer comes up.
-void ble_prov_config_eth_boot_apply(void)
-{
-    ble_prov_eth_store_t *store = (ble_prov_eth_store_t *)buffer_calloc(1, sizeof(*store));
-    int len;
-
-    if (store == NULL) {
-        return;
+    if (poe == NULL) {
+        return AICAM_ERROR_NO_MEMORY;
     }
-    len = storage_nvs_read(NVS_USER, BLE_PROV_ETH_NVS_KEY, store, sizeof(*store));
-    if (len == (int)sizeof(*store) && store->magic == BLE_PROV_ETH_MAGIC && store->static_ip) {
-        LOG_SVC_INFO(LOG_TAG "restoring static IP %u.%u.%u.%u on the PoE port\r\n",
-                     store->ip[0], store->ip[1], store->ip[2], store->ip[3]);
-        (void)eth_apply_config(true, store->ip, store->gw, store->mask);
+    ret = json_config_get_poe_config(poe);
+    if (ret == AICAM_OK) {
+        poe->ip_mode = g_plan.ethernet.static_ip ? POE_IP_MODE_STATIC : POE_IP_MODE_DHCP;
+        if (g_plan.ethernet.static_ip) {
+            ipv4_text_to_bytes(g_plan.ethernet.ip, poe->ip_addr);
+            ipv4_text_to_bytes(g_plan.ethernet.gateway, poe->gateway);
+            ipv4_text_to_bytes(g_plan.ethernet.netmask, poe->netmask);
+        }
+        ret = json_config_set_poe_config(poe);
     }
-    buffer_free(store);
+    buffer_free(poe);
+    return ret;
 }
 
 void ble_prov_config_reset_persisted(void)
 {
-    ble_prov_eth_store_t store;
-
-    // The caller ends every session first: nothing can store the record again
-    (void)storage_nvs_delete(NVS_USER, BLE_PROV_ETH_NVS_KEY);
-    if (storage_nvs_read(NVS_USER, BLE_PROV_ETH_NVS_KEY, &store, sizeof(store)) == (int)sizeof(store)) {
-        LOG_SVC_WARN(LOG_TAG "the Ethernet settings outlived the reset\r\n");
-    }
+    // Ethernet/PoE settings now live in json_config_mgr and are reset by
+    // json_config_reset_to_default(). Still purge any legacy private NVS record
+    // left behind by earlier builds.
+    (void)storage_nvs_delete(NVS_USER, BLE_PROV_ETH_LEGACY_NVS_KEY);
 }
 
 static aicam_result_t persist_halow(void)
@@ -1060,7 +1049,7 @@ static aicam_result_t persist_mqtt(void)
         mqtt->data_report_topic[0] = '\0';
         strncpy(mqtt->data_report_topic, g_plan.mqtt.topic, sizeof(mqtt->data_report_topic) - 1);
         mqtt->data_report_qos = g_plan.mqtt.qos;
-        if (!g_plan.mqtt.tls) {
+        if (g_plan.mqtt.has_tls && !g_plan.mqtt.tls) {
             mqtt->base_config.ca_cert_path[0] = '\0';
             mqtt->base_config.ca_cert_len    = 0;
             mqtt->base_config.ca_cert_data[0] = '\0';
@@ -1114,8 +1103,11 @@ static aicam_result_t persist_webhook(void)
     webhook.url[sizeof(webhook.url) - 1] = '\0';
     if (g_plan.webhook.has_secret) {
         strncpy(webhook.secret, g_plan.webhook.secret, sizeof(webhook.secret) - 1);
-        // A secret only reaches the request when some auth mode uses it
-        if (strcmp(webhook.auth_type, "none") == 0) {
+        webhook.secret[sizeof(webhook.secret) - 1] = '\0';
+        if (webhook.secret[0] == '\0') {
+            strcpy(webhook.auth_type, "none");
+        } else if (strcmp(webhook.auth_type, "none") == 0) {
+            // A secret only reaches the request when some auth mode uses it
             strcpy(webhook.auth_type, "bearer");
         }
     }
@@ -1288,16 +1280,12 @@ void ble_prov_config_apply(void)
         apply_halow();
     }
     if (present & SEC_ETHERNET) {
-        uint8_t ip[4], gw[4], mask[4];
-
-        // The module can be gone by now; the address is kept for when it is back (eth_boot_apply)
+        // The module can be gone by now; json_config_mgr holds the settings for
+        // when communication_service brings PoE up.
         if (!communication_is_type_available(COMM_TYPE_POE)) {
             LOG_SVC_INFO(LOG_TAG "PoE module not present; settings apply when it is\r\n");
         } else {
-            ipv4_text_to_bytes(g_plan.ethernet.ip, ip);
-            ipv4_text_to_bytes(g_plan.ethernet.gateway, gw);
-            ipv4_text_to_bytes(g_plan.ethernet.netmask, mask);
-            ret = eth_apply_config(g_plan.ethernet.static_ip, ip, gw, mask);
+            ret = communication_poe_apply_config();
             LOG_SVC_INFO(LOG_TAG "apply ethernet %s: %d\r\n", g_plan.ethernet.static_ip ? "static" : "dhcp", (int)ret);
         }
     }
@@ -1324,6 +1312,7 @@ void ble_prov_config_get(cJSON *data, ct_prov_result_t *result)
     cJSON *section;
     const network_scan_result_t *newest = NULL;
     communication_type_t type;
+    uint32_t present = networks_present();
 
     if (net == NULL || mqtt == NULL || capture == NULL) {
         buffer_free(net);
@@ -1346,24 +1335,28 @@ void ble_prov_config_get(cJSON *data, ct_prov_result_t *result)
         memset(&webhook, 0, sizeof(webhook));
     }
 
-    // wifi: the most recently used known network
-    for (uint32_t i = 0; i < net->known_network_count && i < 16; i++) {
-        if (net->known_networks[i].ssid[0] == '\0') {
-            continue;
+    // wifi: the most recently used known network (only when Wi-Fi is present)
+    if (network_available(present, COMM_TYPE_WIFI)) {
+        for (uint32_t i = 0; i < net->known_network_count && i < 16; i++) {
+            if (net->known_networks[i].ssid[0] == '\0') {
+                continue;
+            }
+            if (newest == NULL || net->known_networks[i].last_connected_time > newest->last_connected_time) {
+                newest = &net->known_networks[i];
+            }
         }
-        if (newest == NULL || net->known_networks[i].last_connected_time > newest->last_connected_time) {
-            newest = &net->known_networks[i];
-        }
-    }
-    if (newest != NULL) {
-        section = cJSON_AddObjectToObject(data, "wifi");
-        cJSON_AddStringToObject(section, "ssid", newest->ssid);
-        if (strcmp(newest->bssid, BLE_PROV_ANY_BSSID_TEXT) != 0 && newest->bssid[0] != '\0') {
-            cJSON_AddStringToObject(section, "bssid", newest->bssid);
+        if (newest != NULL) {
+            section = cJSON_AddObjectToObject(data, "wifi");
+            cJSON_AddStringToObject(section, "ssid", newest->ssid);
+            if (strcmp(newest->bssid, BLE_PROV_ANY_BSSID_TEXT) != 0 && newest->bssid[0] != '\0') {
+                cJSON_AddStringToObject(section, "bssid", newest->bssid);
+            }
         }
     }
 
-    if (net->cellular.apn[0] != '\0') {
+    if (network_available(present, COMM_TYPE_CELLULAR) &&
+        (net->cellular.apn[0] != '\0' || net->cellular.username[0] != '\0' ||
+         net->cellular.authentication != CELLULAR_AUTH_NONE || net->cellular.enable_roaming)) {
         const char *auth = "none";
 
         section = cJSON_AddObjectToObject(data, "cellular");
@@ -1382,7 +1375,7 @@ void ble_prov_config_get(cJSON *data, ct_prov_result_t *result)
         cJSON_AddBoolToObject(section, "roaming", net->cellular.enable_roaming ? true : false);
     }
 
-    if (net->halow_ssid[0] != '\0') {
+    if (network_available(present, COMM_TYPE_HALOW) && net->halow_ssid[0] != '\0') {
         section = cJSON_AddObjectToObject(data, "halow");
         cJSON_AddStringToObject(section, "ssid", net->halow_ssid);
         if (net->halow_country_code[0] != '\0') {
@@ -1390,47 +1383,44 @@ void ble_prov_config_get(cJSON *data, ct_prov_result_t *result)
         }
     }
 
-    // ethernet: the stored provisioning state (the W5500 default is DHCP)
-    {
-        ble_prov_eth_store_t *store = (ble_prov_eth_store_t *)buffer_calloc(1, sizeof(*store));
+    // ethernet: unified with json_config_mgr PoE config (shared with WebUI / comm service)
+    if (network_available(present, COMM_TYPE_POE)) {
+        poe_config_persist_t poe;
 
-        if (store != NULL) {
-            int len = storage_nvs_read(NVS_USER, BLE_PROV_ETH_NVS_KEY, store, sizeof(*store));
-
-            if (len == (int)sizeof(*store) && store->magic == BLE_PROV_ETH_MAGIC) {
-                section = cJSON_AddObjectToObject(data, "ethernet");
-                cJSON_AddStringToObject(section, "ip_mode", store->static_ip ? "static" : "dhcp");
-                if (store->static_ip) {
-                    char text[16];
-                    snprintf(text, sizeof(text), "%u.%u.%u.%u", store->ip[0], store->ip[1], store->ip[2], store->ip[3]);
-                    cJSON_AddStringToObject(section, "ip", text);
-                    snprintf(text, sizeof(text), "%u.%u.%u.%u", store->gw[0], store->gw[1], store->gw[2], store->gw[3]);
-                    cJSON_AddStringToObject(section, "gateway", text);
-                    snprintf(text, sizeof(text), "%u.%u.%u.%u", store->mask[0], store->mask[1], store->mask[2], store->mask[3]);
-                    cJSON_AddStringToObject(section, "netmask", text);
-                }
+        if (json_config_get_poe_config(&poe) == AICAM_OK) {
+            section = cJSON_AddObjectToObject(data, "ethernet");
+            cJSON_AddStringToObject(section, "ip_mode", (poe.ip_mode == POE_IP_MODE_STATIC) ? "static" : "dhcp");
+            if (poe.ip_mode == POE_IP_MODE_STATIC) {
+                char text[16];
+                snprintf(text, sizeof(text), "%u.%u.%u.%u", poe.ip_addr[0], poe.ip_addr[1], poe.ip_addr[2], poe.ip_addr[3]);
+                cJSON_AddStringToObject(section, "ip", text);
+                snprintf(text, sizeof(text), "%u.%u.%u.%u", poe.gateway[0], poe.gateway[1], poe.gateway[2], poe.gateway[3]);
+                cJSON_AddStringToObject(section, "gateway", text);
+                snprintf(text, sizeof(text), "%u.%u.%u.%u", poe.netmask[0], poe.netmask[1], poe.netmask[2], poe.netmask[3]);
+                cJSON_AddStringToObject(section, "netmask", text);
             }
-            buffer_free(store);
         }
     }
 
-    type = communication_get_preferred_type();
-    if (type == COMM_TYPE_NONE || type >= COMM_TYPE_MAX) {
-        type = communication_get_current_type();
-    }
-    if (type != COMM_TYPE_NONE && type < COMM_TYPE_MAX) {
-        const char *wire = NULL;
-
-        section = cJSON_AddObjectToObject(data, "comm");
-        switch (type) {
-            case COMM_TYPE_WIFI:     wire = "wifi"; break;
-            case COMM_TYPE_CELLULAR: wire = "cellular"; break;
-            case COMM_TYPE_HALOW:    wire = "halow"; break;
-            case COMM_TYPE_POE:      wire = "ethernet"; break;
-            default: break;
+    if (comm_declared(present)) {
+        type = communication_get_preferred_type();
+        if (type == COMM_TYPE_NONE || type >= COMM_TYPE_MAX) {
+            type = communication_get_current_type();
         }
-        if (wire != NULL) {
-            cJSON_AddStringToObject(section, "type", wire);
+        if (type != COMM_TYPE_NONE && type < COMM_TYPE_MAX) {
+            const char *wire = NULL;
+
+            section = cJSON_AddObjectToObject(data, "comm");
+            switch (type) {
+                case COMM_TYPE_WIFI:     wire = "wifi"; break;
+                case COMM_TYPE_CELLULAR: wire = "cellular"; break;
+                case COMM_TYPE_HALOW:    wire = "halow"; break;
+                case COMM_TYPE_POE:      wire = "ethernet"; break;
+                default: break;
+            }
+            if (wire != NULL) {
+                cJSON_AddStringToObject(section, "type", wire);
+            }
         }
     }
 

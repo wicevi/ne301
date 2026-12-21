@@ -3463,15 +3463,16 @@ aicam_result_t device_service_reset_to_factory_defaults(void)
 
     osDelay(200);
     
-    // 1. reset NVS data
+    // 1. Stop BLE provisioning first (and wait for any in-flight config.set /
+    // apply to exit) so nothing can write back to NVS after the reset below.
+    ble_prov_service_factory_reset();
+
+    // 2. Reset JSON NVS configuration (including unified Ethernet/PoE settings)
     aicam_result_t result = json_config_reset_to_default(NULL);
     if (result != AICAM_OK) {
         LOG_SVC_ERROR("Failed to reset JSON config: %d", result);
         return result;
     }
-
-    // The settings the BLE provisioning keeps outside the JSON configuration
-    ble_prov_service_factory_reset();
 
     // 2. Optional: Clear other configuration data
     // clear ai model

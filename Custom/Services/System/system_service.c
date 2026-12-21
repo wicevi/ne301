@@ -25,6 +25,7 @@
 #include "communication_service.h"
 #include "web_server.h"
 #include "web_service.h"
+#include "ble_prov_service.h"
 #include "ai_draw_service.h"
 #include "nn.h"
 #include "quick_snapshot.h"
@@ -2275,6 +2276,14 @@ static aicam_result_t prepare_for_sleep(void)
      * tombstone" - leaving .idx entries pointing at gone .json (stale PENDING,
      * upload retried forever). flush_active is set by do_flush_pass/drain. */
     (void)system_service_wait_upload_before_sleep(30000);
+
+    // Stop BLE provisioning before network teardown / sleep so any active link
+    // disconnects cleanly and pending bond writes finish before power-down.
+    result = ble_prov_service_stop();
+    if (result != AICAM_OK && result != AICAM_ERROR_UNAVAILABLE
+        && result != AICAM_ERROR_NOT_INITIALIZED) {
+        LOG_SVC_WARN("BLE provisioning stop before sleep: %d", result);
+    }
 
     // Stop web/WebSocket server before any network teardown to avoid MG_EV_CLOSE
     // running while the stack is being deinited (which can cause hang).

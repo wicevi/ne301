@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "cJSON.h"
+#include "ct_prov_codec.h"
 
 /// @brief CT-Prov/1 request dispatcher (protocol spec sections 6-12).
 ///        Transport agnostic: the BLE GATT binding feeds it the reassembled
@@ -69,9 +70,11 @@ uint16_t ct_prov_dispatch_protocol_error(ct_prov_session_t *session, ct_prov_err
 /// @brief Handle one complete request packet and render the packet to send
 ///        back: the response envelope, or a protocol.error event when the
 ///        request could not be attributed to an id.
+/// @param out_kind optional; when non-NULL, set to CTPROV_PACKET_RESPONSE or
+///                 CTPROV_PACKET_EVENT to match the rendered envelope.
 /// @return packet length in bytes, 0 when it does not fit in out_cap
 uint16_t ct_prov_dispatch_request(ct_prov_session_t *session, const ct_prov_backend_t *backend,
                                   const uint8_t *request, uint16_t request_len,
-                                  uint8_t *out, uint16_t out_cap);
+                                  uint8_t *out, uint16_t out_cap, uint8_t *out_kind);
 
 #endif

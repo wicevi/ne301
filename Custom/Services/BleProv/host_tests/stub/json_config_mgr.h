@@ -41,11 +41,27 @@ typedef struct {
     aicam_bool_t enable_roaming;
 } cellular_config_persist_t;
 
+typedef enum {
+    POE_IP_MODE_DHCP = 0,
+    POE_IP_MODE_STATIC,
+} poe_ip_mode_t;
+
+typedef struct {
+    poe_ip_mode_t ip_mode;
+    uint8_t ip_addr[4];
+    uint8_t netmask[4];
+    uint8_t gateway[4];
+    uint8_t dns_primary[4];
+    uint8_t dns_secondary[4];
+    char hostname[32];
+} poe_config_persist_t;
+
 typedef struct {
     network_scan_result_t known_networks[16];
     uint32_t known_network_count;
     uint32_t preferred_comm_type;
     cellular_config_persist_t cellular;
+    poe_config_persist_t poe;
     char halow_ssid[32];
     char halow_password[64];
     uint32_t halow_security;
@@ -90,6 +106,8 @@ aicam_result_t json_config_get_device_info_config(device_info_config_t *device_i
 aicam_result_t json_config_set_device_info_config(device_info_config_t *device_info_config);
 aicam_result_t json_config_get_network_service_config(network_service_config_t *network_service_config);
 aicam_result_t json_config_set_network_service_config(network_service_config_t *network_service_config);
+aicam_result_t json_config_get_poe_config(poe_config_persist_t *poe_config);
+aicam_result_t json_config_set_poe_config(const poe_config_persist_t *poe_config);
 aicam_result_t json_config_get_mqtt_service_config(mqtt_service_config_t *mqtt_service_config);
 aicam_result_t json_config_set_mqtt_service_config(const mqtt_service_config_t *mqtt_service_config);
 aicam_result_t json_config_get_webhook_config(webhook_config_t *config);

@@ -253,6 +253,21 @@ aicam_bool_t communication_cellular_is_available(void)
     return (fake.available_types & (1u << COMM_TYPE_CELLULAR)) ? AICAM_TRUE : AICAM_FALSE;
 }
 
+aicam_result_t communication_poe_apply_config(void)
+{
+    fake_record("apply_poe");
+    if (fake_failing("apply_poe")) {
+        return fake.fail_code;
+    }
+    fake.eth_cfg.ip_mode = (fake.poe.ip_mode == POE_IP_MODE_STATIC) ? NETIF_IP_MODE_STATIC : NETIF_IP_MODE_DHCP;
+    if (fake.poe.ip_mode == POE_IP_MODE_STATIC) {
+        memcpy(fake.eth_cfg.ip_addr, fake.poe.ip_addr, 4);
+        memcpy(fake.eth_cfg.netmask, fake.poe.netmask, 4);
+        memcpy(fake.eth_cfg.gw, fake.poe.gateway, 4);
+    }
+    return AICAM_OK;
+}
+
 // ==================== netif manager, services ====================
 
 int nm_get_netif_cfg(const char *if_name, netif_config_t *netif_cfg)
@@ -324,6 +339,26 @@ aicam_result_t json_config_get_network_service_config(network_service_config_t *
     fake_copy_text(net->halow_password, sizeof(net->halow_password), fake.halow_password);
     net->halow_security = fake.halow_security;
     fake_copy_text(net->halow_country_code, sizeof(net->halow_country_code), fake.halow_country_code);
+    net->poe = fake.poe;
+    return AICAM_OK;
+}
+
+aicam_result_t json_config_get_poe_config(poe_config_persist_t *poe_config)
+{
+    if (fake.network_read_result != AICAM_OK) {
+        return fake.network_read_result;
+    }
+    *poe_config = fake.poe;
+    return AICAM_OK;
+}
+
+aicam_result_t json_config_set_poe_config(const poe_config_persist_t *poe_config)
+{
+    fake_record("set_poe_config");
+    if (fake_failing("set_poe_config")) {
+        return fake.fail_code;
+    }
+    fake.poe = *poe_config;
     return AICAM_OK;
 }
 

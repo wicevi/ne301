@@ -2464,6 +2464,21 @@ aicam_result_t communication_configure_interface(const char *if_name,
     return result;
 }
 
+static bool bssid_equal_ci(const char *a, const char *b)
+{
+    if (!a || !b) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
 aicam_result_t communication_store_wifi_credentials(const char *ssid, const char *password,
                                                      const char *bssid)
 {
@@ -2511,20 +2526,34 @@ aicam_result_t communication_store_wifi_credentials(const char *ssid, const char
     /* The NWP's join does not sweep channels by itself: a channel of 0 makes
      * it fail with REJOIN_FAILURE (0x10019, verified on NWP 2.17.6), so take
      * the live channel/BSSID/security from the last scan when the network is
-     * visible there. */
+     * visible there. When a specific BSSID is requested, prefer an exact
+     * SSID+BSSID match over another AP sharing the same SSID. */
+    bool has_bssid = (bssid_text[0] != '\0' && strcmp(bssid_text, "00:00:00:00:00:00") != 0);
+    network_scan_result_t *matched = NULL;
     for (i = 0; i < g_communication_service.scan_result_count; i++) {
         network_scan_result_t *scanned = &g_communication_service.scan_results[i];
 
         if (strcmp(scanned->ssid, ssid) == 0) {
-            network.channel = scanned->channel;
-            network.rssi    = scanned->rssi;
-            if (scanned->security != WIRELESS_OPEN && scanned->security < WIRELESS_SECURITY_MAX) {
-                network.security = scanned->security;
+            if (has_bssid && bssid_equal_ci(scanned->bssid, bssid_text)) {
+                matched = scanned;
+                break;
             }
-            if (bssid_text[0] == '\0' || strcmp(bssid_text, "00:00:00:00:00:00") == 0) {
-                strncpy(network.bssid, scanned->bssid, sizeof(network.bssid) - 1);
+            if (matched == NULL) {
+                matched = scanned;
+                if (!has_bssid) {
+                    break;
+                }
             }
-            break;
+        }
+    }
+    if (matched != NULL) {
+        network.channel = matched->channel;
+        network.rssi    = matched->rssi;
+        if (matched->security != WIRELESS_OPEN && matched->security < WIRELESS_SECURITY_MAX) {
+            network.security = matched->security;
+        }
+        if (!has_bssid) {
+            strncpy(network.bssid, matched->bssid, sizeof(network.bssid) - 1);
         }
     }
     network.is_known = AICAM_TRUE;
@@ -2583,13 +2612,27 @@ aicam_result_t communication_apply_wifi_credentials(const char *ssid, const char
     }
     /* A fixed channel: the NWP's join does not sweep channels by itself and
      * fails with REJOIN_FAILURE (0x10019) when given 0. Prefer the live scan
-     * channel (the AP may have moved), fall back to the stored one. */
+     * channel (matching exact BSSID when pinned), fall back to the stored one. */
+    bool has_bssid = (known->bssid[0] != '\0' && strcmp(known->bssid, "00:00:00:00:00:00") != 0);
+    network_scan_result_t *matched = NULL;
     config.wireless_cfg.channel = known->channel;
     for (uint32_t i = 0; i < g_communication_service.scan_result_count; i++) {
-        if (strcmp(g_communication_service.scan_results[i].ssid, ssid) == 0) {
-            config.wireless_cfg.channel = g_communication_service.scan_results[i].channel;
-            break;
+        network_scan_result_t *scanned = &g_communication_service.scan_results[i];
+        if (strcmp(scanned->ssid, ssid) == 0) {
+            if (has_bssid && bssid_equal_ci(scanned->bssid, known->bssid)) {
+                matched = scanned;
+                break;
+            }
+            if (matched == NULL) {
+                matched = scanned;
+                if (!has_bssid) {
+                    break;
+                }
+            }
         }
+    }
+    if (matched != NULL) {
+        config.wireless_cfg.channel = matched->channel;
     }
     config.ip_mode = NETIF_IP_MODE_DHCP;
 

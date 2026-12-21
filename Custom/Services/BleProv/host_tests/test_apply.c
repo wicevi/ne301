@@ -1,6 +1,5 @@
 /*
- * What ble_prov_config_apply() and ble_prov_config_eth_boot_apply() do with
- * the stored sections.
+ * What ble_prov_config_apply() does with the stored sections.
  */
 #include <string.h>
 
@@ -27,7 +26,7 @@ static void brings_up_the_stored_sections_in_order(void)
         "apply_wifi ssid=Office bssid=AA:BB:CC:DD:EE:FF",
         "apply_cellular",
         "set_netif_cfg hw mode=0",
-        "set_netif_cfg wn mode=0",
+        "apply_poe",
         "mqtt_reload",
         "switch_type 1",
     };
@@ -151,46 +150,30 @@ static void applies_ethernet_only_while_the_module_is_present(void)
     CHECK(calls_total() == before, ctx, "no PoE module: the address waits for the module, got '%s'", fake_call(before));
 }
 
-static void eth_boot_apply_restores_a_stored_static_address(void)
+static void applies_ethernet_from_unified_poe_config(void)
 {
-    const char *ctx = "eth boot apply";
-    uint8_t record[64];
+    const char *ctx = "apply ethernet unified";
     config_call_t call = set_call("{\"ethernet\":" PAYLOAD_ETH_STATIC "}", ctx);
 
     expect_ok(&call, ctx);
     call_free(&call);
     uint32_t before = calls_total();
 
-    ble_prov_config_eth_boot_apply();
-    CHECK(calls_total() == before + 1 && strcmp(fake_call(before), "set_netif_cfg wn mode=0") == 0, ctx,
-          "the static address is restored, got '%s'", fake_call(before));
-    CHECK(fake.eth_cfg.ip_addr[0] == 192 && fake.eth_cfg.ip_addr[3] == 232 && fake.eth_cfg.gw[3] == 1, ctx,
-          "address and gateway reach the netif");
+    ble_prov_config_apply();
+    CHECK(calls_total() == before + 1 && strcmp(fake_call(before), "apply_poe") == 0, ctx,
+          "communication_poe_apply_config is called, got '%s'", fake_call(before));
+    CHECK(fake.eth_cfg.ip_mode == NETIF_IP_MODE_STATIC && fake.eth_cfg.ip_addr[0] == 192 &&
+              fake.eth_cfg.ip_addr[3] == 232 && fake.eth_cfg.gw[3] == 1,
+          ctx, "address and gateway reach the netif");
 
     call = set_call("{\"ethernet\":" PAYLOAD_ETH_DHCP "}", ctx);
     expect_ok(&call, ctx);
     call_free(&call);
     before = calls_total();
-    ble_prov_config_eth_boot_apply();
-    CHECK(calls_total() == before, ctx, "DHCP is the compiled-in default: nothing to restore");
-
-    // Two damaged records are ignored: one of the right length without the
-    // magic, and one of a length the store never writes
-    int record_len = storage_nvs_read(NVS_USER, "bleprov_eth", record, sizeof(record));
-
-    CHECK(record_len > 0, ctx, "the DHCP request left a record, got %d bytes", record_len);
-    if (record_len > 0) {
-        memset(record, 0, sizeof(record));
-        storage_nvs_write(NVS_USER, "bleprov_eth", record, (size_t)record_len);
-        before = calls_total();    // the fake records the direct write too
-        ble_prov_config_eth_boot_apply();
-        CHECK(calls_total() == before, ctx, "a record without the magic is ignored");
-
-        storage_nvs_write(NVS_USER, "bleprov_eth", record, (size_t)(record_len - 1));
-        before = calls_total();
-        ble_prov_config_eth_boot_apply();
-        CHECK(calls_total() == before, ctx, "a record of another length is ignored");
-    }
+    ble_prov_config_apply();
+    CHECK(calls_total() == before + 1 && strcmp(fake_call(before), "apply_poe") == 0, ctx,
+          "DHCP is applied through communication_poe_apply_config");
+    CHECK(fake.eth_cfg.ip_mode == NETIF_IP_MODE_DHCP, ctx, "netif switched back to DHCP");
 }
 #endif
 
@@ -216,6 +199,6 @@ void test_apply(void)
 #if NETIF_ETH_WAN_IS_ENABLE
     applies_ethernet_only_while_the_module_is_present();
     fake_reset();
-    eth_boot_apply_restores_a_stored_static_address();
+    applies_ethernet_from_unified_poe_config();
 #endif
 }

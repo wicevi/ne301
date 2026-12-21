@@ -46,13 +46,15 @@ void ble_prov_config_get(cJSON *data, ct_prov_result_t *result);
 ///        Blocking (network joins, type switch): run it on its own thread.
 void ble_prov_config_apply(void);
 
-/// @brief Re-apply the stored Ethernet/PoE IP mode at boot (the W5500 netif
-///        starts from its compiled-in DHCP defaults).
-void ble_prov_config_eth_boot_apply(void);
+/// @brief Bring the STA link back after a Wi-Fi scan left it down (e.g. when
+///        the user scanned networks and closed the session without saving new
+///        Wi-Fi credentials). Blocking: run on the apply thread, never inside
+///        ble_prov_config_scan().
+void ble_prov_config_scan_rejoin(void);
 
-/// @brief Forget what this module stores outside the JSON configuration, for
-///        a factory reset: today the Ethernet/PoE IP settings. Call it after
-///        the JSON configuration itself was restored. Pairing keys are kept.
+/// @brief Clean up any legacy private NVS record outside json_config_mgr on
+///        factory reset. Ethernet/PoE settings now live in json_config_mgr and
+///        are reset by json_config_reset_to_default().
 void ble_prov_config_reset_persisted(void);
 
 /// @brief Forget the scan snapshot (the cursor is only valid within a connection)
@@ -61,5 +63,8 @@ void ble_prov_config_scan_reset(void);
 /// @brief Mark whether an apply is running: scan and config.set answer BUSY
 ///        while the network configuration paths are in use.
 void ble_prov_config_set_applying(bool applying);
+
+/// @brief True while ble_prov_config_apply() is running on the apply thread.
+bool ble_prov_config_is_applying(void);
 
 #endif

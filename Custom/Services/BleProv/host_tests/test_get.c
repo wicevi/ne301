@@ -82,10 +82,18 @@ static void describes_an_unconfigured_device(void)
     config_call_t get = get_call();
 
     expect_ok(&get, ctx);
+#if NETIF_ETH_WAN_IS_ENABLE
+    expect_data(&get,
+                "{\"ethernet\":{\"ip_mode\":\"dhcp\"},"
+                "\"mqtt\":{\"enable\":false,\"host\":\"\",\"port\":1883,\"tls\":false,\"qos\":0},"
+                "\"webhook\":{\"enable\":false}}",
+                ctx);
+#else
     expect_data(&get,
                 "{\"mqtt\":{\"enable\":false,\"host\":\"\",\"port\":1883,\"tls\":false,\"qos\":0},"
                 "\"webhook\":{\"enable\":false}}",
                 ctx);
+#endif
     call_free(&get);
 }
 
@@ -181,38 +189,63 @@ static void survives_read_failures(void)
 }
 
 #if NETIF_ETH_WAN_IS_ENABLE
-static void factory_reset_forgets_the_ethernet_settings(void)
+static void factory_reset_cleans_legacy_ethernet_record(void)
 {
-    // The Ethernet settings live in a record of their own, outside the JSON
-    // configuration the factory reset restores: they have to go with it.
     const char *ctx = "factory reset";
-    config_call_t set = set_call("{\"wifi\":{\"ssid\":\"Office\"},\"ethernet\":" PAYLOAD_ETH_STATIC "}", ctx);
+    uint8_t dummy[16] = {1, 2, 3, 4};
 
+    // Legacy bleprov_eth record is purged by ble_prov_config_reset_persisted();
+    // active Ethernet settings live in json_config_mgr (fake.poe).
+    storage_nvs_write(NVS_USER, "bleprov_eth", dummy, sizeof(dummy));
+    ble_prov_config_reset_persisted();
+    CHECK(storage_nvs_read(NVS_USER, "bleprov_eth", dummy, sizeof(dummy)) < 0, ctx,
+          "legacy bleprov_eth key was removed");
+
+    config_call_t set = set_call("{\"wifi\":{\"ssid\":\"Office\"},\"ethernet\":" PAYLOAD_ETH_STATIC "}", ctx);
+    expect_ok(&set, ctx);
+    call_free(&set);
+    CHECK(fake.poe.ip_mode == POE_IP_MODE_STATIC && fake.poe.ip_addr[0] == 192 && fake.poe.ip_addr[3] == 232,
+          ctx, "ethernet stored in json_config_mgr poe config");
+
+    // Simulate json_config_reset_to_default() restoring PoE defaults
+    memset(&fake.poe, 0, sizeof(fake.poe));
+    config_call_t get = get_call();
+    expect_ok(&get, ctx);
+    CHECK(strcmp(item_of(item_of(get.data, "ethernet"), "ip_mode")->valuestring, "dhcp") == 0, ctx,
+          "ethernet reads back as dhcp after json_config reset");
+    call_free(&get);
+}
+#endif
+
+static void filters_absent_networks_and_emits_non_apn_cellular(void)
+{
+    const char *ctx = "config.get filtering";
+#if BLE_PROV_TEST_ALL_INTERFACES
+    config_call_t set = set_call("{\"cellular\":{\"roaming\":true,\"auth\":\"pap\"}}", ctx);
     expect_ok(&set, ctx);
     call_free(&set);
 
-    ble_prov_config_reset_persisted();
-
     config_call_t get = get_call();
-
     expect_ok(&get, ctx);
-    CHECK(item_of(get.data, "ethernet") == NULL, ctx, "ethernet is back to its compiled-in default, got %s",
-          (item_of(get.data, "ethernet") != NULL) ? harness_json_print(item_of(get.data, "ethernet"), ctx) : "");
+    CHECK(item_of(get.data, "cellular") != NULL &&
+              cJSON_IsTrue(item_of(item_of(get.data, "cellular"), "roaming")) &&
+              strcmp(item_of(item_of(get.data, "cellular"), "auth")->valuestring, "pap") == 0,
+          ctx, "cellular section is emitted when roaming/auth is set without apn");
     call_free(&get);
 
-    uint32_t before = calls_total();
-
-    ble_prov_config_eth_boot_apply();
-    CHECK(calls_total() == before, ctx, "nothing is restored at the next boot");
-
-    // what the JSON configuration holds is the caller's business
-    config_call_t wifi = get_call();
-
-    CHECK(strcmp(item_of(item_of(wifi.data, "wifi"), "ssid")->valuestring, "Office") == 0, ctx,
-          "the Wi-Fi settings are not this call's to touch");
-    call_free(&wifi);
-}
+    // Hide all networks except Wi-Fi: cellular, halow, ethernet, comm must disappear
+    fake.available_types = (1u << COMM_TYPE_WIFI);
+    fake.preferred_type = COMM_TYPE_WIFI;
+    get = get_call();
+    expect_ok(&get, ctx);
+    CHECK(item_of(get.data, "cellular") == NULL && item_of(get.data, "halow") == NULL &&
+              item_of(get.data, "ethernet") == NULL && item_of(get.data, "comm") == NULL,
+          ctx, "unavailable network sections and comm are omitted");
+    call_free(&get);
+#else
+    (void)ctx;
 #endif
+}
 
 static void agrees_with_the_golden_shape(void)
 {
@@ -255,8 +288,10 @@ void test_get(void)
     survives_read_failures();
     fake_reset();
 #if NETIF_ETH_WAN_IS_ENABLE
-    factory_reset_forgets_the_ethernet_settings();
+    factory_reset_cleans_legacy_ethernet_record();
 #endif
+    fake_reset();
+    filters_absent_networks_and_emits_non_apn_cellular();
     fake_reset();
     agrees_with_the_golden_shape();
 }

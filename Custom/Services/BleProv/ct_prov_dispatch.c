@@ -186,9 +186,8 @@ static bool ct_prov_nesting_ok(const uint8_t *request, uint16_t request_len)
     return true;
 }
 
-static const char *ct_prov_result_op(const char *request_op)
+static const char *ct_prov_result_op(const char *request_op, char *buf, size_t buf_cap)
 {
-    static char result_op[64];
     size_t len = strlen(request_op);
 
     for (size_t i = 0; i < sizeof(s_ops) / sizeof(s_ops[0]); i++) {
@@ -197,15 +196,15 @@ static const char *ct_prov_result_op(const char *request_op)
         }
     }
     // Unknown op: answer with its ".result" form so the client can correlate it
-    if (len > sizeof(result_op) - 8) {
-        len = sizeof(result_op) - 8;
+    if (len > buf_cap - 8) {
+        len = buf_cap - 8;
     }
-    memcpy(result_op, request_op, len);
-    result_op[len] = '\0';
-    if (len < 7 || strcmp(&result_op[len - 7], ".result") != 0) {
-        strcat(result_op, ".result");
+    memcpy(buf, request_op, len);
+    buf[len] = '\0';
+    if (len < 7 || strcmp(&buf[len - 7], ".result") != 0) {
+        strcat(buf, ".result");
     }
-    return result_op;
+    return buf;
 }
 
 uint16_t ct_prov_dispatch_protocol_error(ct_prov_session_t *session, ct_prov_err_t code, const char *message,
@@ -216,7 +215,7 @@ uint16_t ct_prov_dispatch_protocol_error(ct_prov_session_t *session, ct_prov_err
 
 uint16_t ct_prov_dispatch_request(ct_prov_session_t *session, const ct_prov_backend_t *backend,
                                   const uint8_t *request, uint16_t request_len,
-                                  uint8_t *out, uint16_t out_cap)
+                                  uint8_t *out, uint16_t out_cap, uint8_t *out_kind)
 {
     const char *parse_end = NULL;
     const char *cursor;
@@ -228,10 +227,15 @@ uint16_t ct_prov_dispatch_request(ct_prov_session_t *session, const ct_prov_back
     cJSON *request_data;
     const char *op;
     const char *result_op;
+    char result_op_buf[64];
     const char *scan_section;
     const char *scan_cursor;
     uint16_t len;
     bool close_session = false;
+
+    if (out_kind != NULL) {
+        *out_kind = CTPROV_PACKET_EVENT;
+    }
 
     if (request_len >= 3 && request[0] == 0xEF && request[1] == 0xBB && request[2] == 0xBF) {
         return ct_prov_render_event(session, CTPROV_ERR_INVALID_MESSAGE, "byte order mark is forbidden", out, out_cap);
@@ -265,8 +269,11 @@ uint16_t ct_prov_dispatch_request(ct_prov_session_t *session, const ct_prov_back
         cJSON_Delete(root);
         return ct_prov_render_event(session, CTPROV_ERR_INVALID_MESSAGE, "op must be a non-empty string", out, out_cap);
     }
+    if (out_kind != NULL) {
+        *out_kind = CTPROV_PACKET_RESPONSE;
+    }
     op         = item->valuestring;
-    result_op  = ct_prov_result_op(op);
+    result_op  = ct_prov_result_op(op, result_op_buf, sizeof(result_op_buf));
     request_data = cJSON_GetObjectItemCaseSensitive(root, "data");
     if (request_data != NULL && !cJSON_IsObject(request_data)) {
         cJSON_Delete(root);

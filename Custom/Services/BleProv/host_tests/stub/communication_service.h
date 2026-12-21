@@ -38,6 +38,8 @@ typedef struct {
     char pin_code[16];
     cellular_auth_type_t authentication;
     aicam_bool_t enable_roaming;
+    uint8_t operator;
+    char plmn[8];
 } cellular_connection_settings_t;
 
 // Communication status of one network type
@@ -90,5 +92,6 @@ aicam_result_t communication_cellular_get_settings(cellular_connection_settings_
 aicam_result_t communication_cellular_set_settings(const cellular_connection_settings_t *settings);
 aicam_result_t communication_cellular_store_settings(const cellular_connection_settings_t *settings);
 aicam_bool_t communication_cellular_is_available(void);
+aicam_result_t communication_poe_apply_config(void);
 
 #endif
