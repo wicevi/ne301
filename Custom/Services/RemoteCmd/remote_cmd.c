@@ -387,7 +387,8 @@ static uint32_t remote_cmd_crc32_update(uint32_t crc, const uint8_t *data, size_
     return crc;
 }
 
-static void remote_cmd_clear_control_retain(void);
+static aicam_bool_t remote_cmd_clear_control_retain(void);
+static void remote_cmd_drain_mqtt_outbox(uint32_t timeout_ms);
 
 static aicam_bool_t remote_cmd_is_lp_essential_wake(void)
 {
@@ -498,16 +499,18 @@ static void remote_cmd_maybe_reboot_after_drain(void)
      * command was actually received (avoids extra publish for retain=0 commands). */
     if (g_rc.retain_dirty) {
         uint32_t gen = g_rc.retain_gen;
-        remote_cmd_clear_control_retain();
-        uint32_t primask = __get_PRIMASK();
-        __disable_irq();
-        if (g_rc.retain_gen == gen) {
-            g_rc.retain_dirty = AICAM_FALSE;
-        }
-        if (!primask) {
-            __enable_irq();
+        if (remote_cmd_clear_control_retain()) {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            if (g_rc.retain_gen == gen) {
+                g_rc.retain_dirty = AICAM_FALSE;
+            }
+            if (!primask) {
+                __enable_irq();
+            }
         }
     }
+    remote_cmd_drain_mqtt_outbox(2000u);
     osDelay(g_rc.reboot_delay_ms ? g_rc.reboot_delay_ms : REMOTE_CMD_OTA_REBOOT_DELAY_MS);
 #if ENABLE_U0_MODULE
     u0_module_clear_wakeup_flag();
@@ -592,15 +595,18 @@ static int remote_cmd_ota_flash_flush(upgrade_handle_t *handle,
     return 0;
 }
 
-static void remote_cmd_clear_control_retain(void)
+static aicam_bool_t remote_cmd_clear_control_retain(void)
 {
     mqtt_service_topic_config_t tc;
-    if (mqtt_service_get_topic_config(&tc) != AICAM_OK || !tc.data_receive_topic[0]) {
-        return;
+    if (!mqtt_service_is_connected() ||
+        mqtt_service_get_topic_config(&tc) != AICAM_OK ||
+        !tc.data_receive_topic[0]) {
+        return AICAM_FALSE;
     }
     /* Empty retain payload clears the retained control command on the broker. */
-    (void)mqtt_service_publish(tc.data_receive_topic, (const uint8_t *)"", 0,
-                               tc.data_receive_qos, 1);
+    int rc = mqtt_service_publish(tc.data_receive_topic, (const uint8_t *)"", 0,
+                                  tc.data_receive_qos, 1);
+    return (rc >= 0) ? AICAM_TRUE : AICAM_FALSE;
 }
 
 static void remote_cmd_drain_mqtt_outbox(uint32_t timeout_ms)
@@ -613,6 +619,10 @@ static void remote_cmd_drain_mqtt_outbox(uint32_t timeout_ms)
             break;
         }
         osDelay(25);
+    }
+    /* Brief settle window for QoS 0 / offloaded socket TX flush before power cut. */
+    if (mqtt_service_is_connected()) {
+        osDelay(50);
     }
 }
 
@@ -630,14 +640,15 @@ static void remote_cmd_clear_control_retain_if_idle(void)
     /* pending_jobs includes the job currently finishing; wait until only us. */
     if (queued == 0 && g_rc.pending_jobs <= 1) {
         uint32_t gen = g_rc.retain_gen;
-        remote_cmd_clear_control_retain();
-        uint32_t primask = __get_PRIMASK();
-        __disable_irq();
-        if (g_rc.retain_gen == gen) {
-            g_rc.retain_dirty = AICAM_FALSE;
-        }
-        if (!primask) {
-            __enable_irq();
+        if (remote_cmd_clear_control_retain()) {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            if (g_rc.retain_gen == gen) {
+                g_rc.retain_dirty = AICAM_FALSE;
+            }
+            if (!primask) {
+                __enable_irq();
+            }
         }
     } else {
         LOG_SVC_INFO("remote_cmd: skip retain clear (%u queued, pending=%ld)",
@@ -803,12 +814,13 @@ static aicam_result_t remote_cmd_do_caps_report(remote_job_t *job)
 {
     cJSON *caps = remote_cmd_build_capabilities_json();
     if (!caps) {
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 500, "oom", NULL);
         return AICAM_ERROR_NO_MEMORY;
     }
+    remote_cmd_clear_control_retain_if_idle();
     remote_cmd_publish_status_code(job, "done", AICAM_TRUE, 200, "Capabilities reported", caps);
     cJSON_Delete(caps);
-    remote_cmd_clear_control_retain_if_idle();
     return AICAM_OK;
 }
 
@@ -848,6 +860,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     /* ~8.5KB struct — keep off the 16KB task stack. */
     aicam_global_config_t *cfg = (aicam_global_config_t *)buffer_calloc(1, sizeof(*cfg));
     if (!cfg) {
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "oom", NULL);
         return AICAM_ERROR_NO_MEMORY;
     }
@@ -855,6 +868,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     aicam_result_t r = json_config_get_config(cfg);
     if (r != AICAM_OK) {
         buffer_free(cfg);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "get_config failed", NULL);
         return r;
     }
@@ -862,6 +876,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     char *buf = buffer_calloc(1, JSON_CONFIG_MAX_BUFFER_SIZE);
     if (!buf) {
         buffer_free(cfg);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "oom", NULL);
         return AICAM_ERROR_NO_MEMORY;
     }
@@ -870,6 +885,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     cfg = NULL;
     if (r != AICAM_OK) {
         buffer_free(buf);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "serialize failed", NULL);
         return r;
     }
@@ -877,6 +893,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     cJSON *config_obj = cJSON_Parse(buf);
     buffer_free(buf);
     if (!config_obj) {
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "parse serialized config failed", NULL);
         return AICAM_ERROR;
     }
@@ -898,6 +915,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
         cJSON *filtered = cJSON_CreateObject();
         if (!filtered) {
             cJSON_Delete(config_obj);
+            remote_cmd_clear_control_retain_if_idle();
             remote_cmd_publish_status(job, "failed", AICAM_FALSE, "oom", NULL);
             return AICAM_ERROR_NO_MEMORY;
         }
@@ -919,6 +937,7 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     cJSON *wrap = cJSON_CreateObject();
     if (!wrap) {
         cJSON_Delete(config_obj);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "oom", NULL);
         return AICAM_ERROR_NO_MEMORY;
     }
@@ -938,13 +957,15 @@ static aicam_result_t remote_cmd_do_config_report(remote_job_t *job)
     cJSON_AddNumberToObject(wrap, "timestamp", ts);
     cJSON_AddItemToObject(wrap, "config", config_obj);
 
+    if (mqtt_service_is_connected()) {
+        remote_cmd_clear_control_retain_if_idle();
+    }
     aicam_result_t pub = remote_cmd_publish_json_to(job->response_topic, wrap);
     cJSON_Delete(wrap);
     if (pub != AICAM_OK) {
-        LOG_SVC_WARN("remote_cmd config_report publish failed (%d); keep retain", (int)pub);
+        LOG_SVC_WARN("remote_cmd config_report publish failed (%d)", (int)pub);
         return pub;
     }
-    remote_cmd_clear_control_retain_if_idle();
     return AICAM_OK;
 }
 
@@ -1728,8 +1749,8 @@ static void remote_cmd_apply_config_live(const aicam_global_config_t *old_cfg,
 static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
 {
     if (!job->owned_payload || job->owned_payload_len == 0) {
-        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 400, "missing config", NULL);
         remote_cmd_clear_control_retain_if_idle();
+        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 400, "missing config", NULL);
         return AICAM_ERROR_INVALID_PARAM;
     }
 
@@ -1739,6 +1760,7 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
     if (!old_cfg || !new_cfg) {
         if (old_cfg) buffer_free(old_cfg);
         if (new_cfg) buffer_free(new_cfg);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "oom", NULL);
         return AICAM_ERROR_NO_MEMORY;
     }
@@ -1747,6 +1769,7 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
     if (r != AICAM_OK) {
         buffer_free(old_cfg);
         buffer_free(new_cfg);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "get current config failed", NULL);
         return r;
     }
@@ -1763,8 +1786,8 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
     if (r != AICAM_OK) {
         buffer_free(old_cfg);
         buffer_free(new_cfg);
-        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 422, "parse config failed", NULL);
         remote_cmd_clear_control_retain_if_idle();
+        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 422, "parse config failed", NULL);
         return r;
     }
 
@@ -1793,9 +1816,9 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
                     cJSON_Delete(cfg_root);
                     buffer_free(old_cfg);
                     buffer_free(new_cfg);
+                    remote_cmd_clear_control_retain_if_idle();
                     remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 400,
                                                    "invalid sys_clk_profile", NULL);
-                    remote_cmd_clear_control_retain_if_idle();
                     return AICAM_ERROR_INVALID_PARAM;
                 }
                 if (profile != 0) {
@@ -1810,6 +1833,7 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
     if (r != AICAM_OK) {
         buffer_free(old_cfg);
         buffer_free(new_cfg);
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "failed", AICAM_FALSE, "apply config failed", NULL);
         return r;
     }
@@ -1821,6 +1845,7 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
         if (fsbl_app_write_sys_clk_config(&sysclk_cfg) != 0) {
             buffer_free(old_cfg);
             buffer_free(new_cfg);
+            remote_cmd_clear_control_retain_if_idle();
             remote_cmd_publish_status(job, "failed", AICAM_FALSE,
                                       "config saved but sys_clk_profile write failed", NULL);
             return AICAM_ERROR;
@@ -1935,9 +1960,9 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
         msg = "Configuration applied live";
     }
 
-    if (!auto_reboot) {
-        remote_cmd_clear_control_retain_if_idle();
-    }
+    /* Clear retain BEFORE publishing terminal "done" (even when auto_reboot is
+     * armed) so cloud queue promotion cannot race a later reboot-drain clear. */
+    remote_cmd_clear_control_retain_if_idle();
     remote_cmd_publish_status(job, "done", AICAM_TRUE, msg, extra);
     if (extra) {
         cJSON_Delete(extra);
@@ -1963,6 +1988,7 @@ static aicam_result_t remote_cmd_do_reboot(remote_job_t *job)
     if (extra) {
         cJSON_AddNumberToObject(extra, "delay_seconds", (double)job->reboot_delay_sec);
     }
+    remote_cmd_clear_control_retain_if_idle();
     remote_cmd_publish_status(job, "rebooting", AICAM_TRUE, "Rebooting device", extra);
     if (extra) {
         cJSON_Delete(extra);
@@ -2087,9 +2113,9 @@ static aicam_result_t remote_ota_fail(remote_job_t *job,
         else if (code == AICAM_ERROR_NOT_FOUND) http_code = 502;
         else if (code == AICAM_ERROR_BUSY) http_code = 503;
         else if (code == AICAM_ERROR_NOT_SUPPORTED) http_code = 501;
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, http_code,
                                        msg ? msg : "OTA failed", NULL);
-        remote_cmd_clear_control_retain_if_idle();
     }
     return code;
 }
@@ -2097,23 +2123,23 @@ static aicam_result_t remote_ota_fail(remote_job_t *job,
 static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t is_last_try)
 {
     if (!job->ota_url[0]) {
-        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 400, "missing url", NULL);
         remote_cmd_clear_control_retain_if_idle();
+        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 400, "missing url", NULL);
         return AICAM_ERROR_INVALID_PARAM;
     }
 
     FirmwareType fw_type = FIRMWARE_APP;
     if (!remote_cmd_parse_fw_type(job->firmware_type, &fw_type)) {
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 501,
                                        "unsupported firmware_type", NULL);
-        remote_cmd_clear_control_retain_if_idle();
         return AICAM_ERROR_NOT_SUPPORTED;
     }
 
     if (!ota_try_claim_external_busy()) {
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, 503,
                                        "OTA already in progress", NULL);
-        remote_cmd_clear_control_retain_if_idle();
         return AICAM_ERROR_BUSY;
     }
     aicam_bool_t external_busy = AICAM_TRUE;
@@ -2519,6 +2545,7 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
     }
 
     if (!remote_cmd_is_lp_fast_wake()) {
+        remote_cmd_clear_control_retain_if_idle();
         remote_cmd_publish_status(job, "rebooting", AICAM_TRUE,
                                   "OTA written; rebooting to confirm", extra);
         if (extra) {
@@ -2542,12 +2569,12 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
     ota_set_external_busy(AICAM_FALSE);
     external_busy = AICAM_FALSE;
 
+    remote_cmd_clear_control_retain_if_idle();
     remote_cmd_publish_status(job, "done", AICAM_TRUE,
                               "OTA written; applies on next boot", extra);
     if (extra) {
         cJSON_Delete(extra);
     }
-    remote_cmd_clear_control_retain_if_idle();
     return AICAM_OK;
 }
 
@@ -2669,12 +2696,18 @@ static aicam_result_t remote_cmd_do_capture(remote_job_t *job)
                 qos = tc.data_report_qos;
             }
             if (topic) {
+                remote_cmd_clear_control_retain_if_idle();
                 (void)mqtt_service_publish_string(topic, s, qos, 0);
+            } else {
+                remote_cmd_clear_control_retain_if_idle();
             }
             buffer_free(s);
+        } else {
+            remote_cmd_clear_control_retain_if_idle();
         }
+    } else {
+        remote_cmd_clear_control_retain_if_idle();
     }
-    remote_cmd_clear_control_retain_if_idle();
     return res;
 }
 
@@ -3074,6 +3107,7 @@ aicam_result_t remote_cmd_before_sleep(void)
             if (!primask) {
                 __enable_irq();
             }
+            remote_cmd_drain_mqtt_outbox(1500u);
             return AICAM_OK;
         }
         if (!primask) {
@@ -3226,23 +3260,49 @@ void remote_cmd_mark_retain_received(void)
 void remote_cmd_clear_retain_now(void)
 {
     uint32_t gen = g_rc.retain_gen;
-    remote_cmd_clear_control_retain();
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    if (g_rc.retain_gen == gen) {
-        g_rc.retain_dirty = AICAM_FALSE;
-    }
-    if (!primask) {
-        __enable_irq();
+    if (remote_cmd_clear_control_retain()) {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (g_rc.retain_gen == gen) {
+            g_rc.retain_dirty = AICAM_FALSE;
+        }
+        if (!primask) {
+            __enable_irq();
+        }
     }
 }
 
 void remote_cmd_notify_sleep_release(aicam_bool_t from_retain)
 {
-    if (from_retain) {
-        remote_cmd_mark_retain_received();
-    }
+    (void)from_retain;
     g_rc.early_sleep_requested = AICAM_TRUE;
+}
+
+aicam_bool_t remote_cmd_try_begin_inline_sleep(void)
+{
+    uint32_t queued = 0;
+    if (g_rc.queue) {
+        queued = (uint32_t)osMessageQueueGetCount(g_rc.queue);
+    }
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (g_rc.submit_blocked || g_rc.reboot_pending ||
+        g_rc.pending_jobs > 0 || queued > 0) {
+        if (!primask) {
+            __enable_irq();
+        }
+        return AICAM_FALSE;
+    }
+    g_rc.pending_jobs++;
+    if (!primask) {
+        __enable_irq();
+    }
+    return AICAM_TRUE;
+}
+
+void remote_cmd_end_inline_sleep(void)
+{
+    remote_cmd_job_end();
 }
 
 aicam_bool_t remote_cmd_is_duplicate_request_id(const char *request_id)

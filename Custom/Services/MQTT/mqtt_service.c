@@ -4919,11 +4919,11 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
     /* CT-Remote/1 §4.1: unknown command -> reply 501 Not Supported */
     if (cmd.cmd_type == MQTT_CMD_UNKNOWN) {
         LOG_SVC_WARN("Unsupported remote command: %s", cmd.cmd_name);
-        (void)mqtt_control_cmd_send_response_ex(&cmd, AICAM_ERROR_NOT_SUPPORTED, 501,
-                                                "failed", "Unsupported command", response_topic);
         if (from_retain) {
             remote_cmd_clear_retain_now();
         }
+        (void)mqtt_control_cmd_send_response_ex(&cmd, AICAM_ERROR_NOT_SUPPORTED, 501,
+                                                "failed", "Unsupported command", response_topic);
         return;
     }
 
@@ -4937,11 +4937,11 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
                 buffer_free(cmd.params.config_update.config_json);
                 cmd.params.config_update.config_json = NULL;
             }
-            (void)mqtt_control_cmd_send_response_ex(&cmd, AICAM_ERROR_TIMEOUT, 410,
-                                                    "failed", "Command expired", response_topic);
             if (from_retain) {
                 remote_cmd_clear_retain_now();
             }
+            (void)mqtt_control_cmd_send_response_ex(&cmd, AICAM_ERROR_TIMEOUT, 410,
+                                                    "failed", "Command expired", response_topic);
             return;
         }
     }
@@ -4971,10 +4971,10 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
         if (result == AICAM_OK) {
             remote_cmd_record_request_id(cmd.request_id);
         } else {
-            mqtt_control_cmd_send_response(&cmd, result, response_topic);
             if (from_retain) {
                 remote_cmd_clear_retain_now();
             }
+            mqtt_control_cmd_send_response(&cmd, result, response_topic);
         }
         return;
     }
@@ -4995,42 +4995,66 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
             buffer_free(cmd.params.config_update.config_json);
             cmd.params.config_update.config_json = NULL;
         }
-        /* Immediate accept/reject; worker publishes phase progress separately. */
-        mqtt_control_cmd_send_response(&cmd, result, response_topic);
         if (result != AICAM_OK && from_retain) {
             remote_cmd_clear_retain_now();
         }
+        /* Immediate accept/reject; worker publishes phase progress separately. */
+        mqtt_control_cmd_send_response(&cmd, result, response_topic);
         return;
     }
 
     if (cmd.cmd_type == MQTT_CMD_SLEEP &&
         system_service_get_current_power_mode() != POWER_MODE_LOW_POWER) {
         LOG_SVC_WARN("Sleep command rejected: device is not in low-power mode");
-        (void)mqtt_control_cmd_send_response_ex(
-            &cmd, AICAM_ERROR_INVALID_STATE, 412,
-            "failed", "Sleep is only available in low-power mode", response_topic);
         if (from_retain) {
             remote_cmd_clear_retain_now();
         }
+        (void)mqtt_control_cmd_send_response_ex(
+            &cmd, AICAM_ERROR_INVALID_STATE, 412,
+            "failed", "Sleep is only available in low-power mode", response_topic);
         return;
     }
 
-    if ((cmd.cmd_type == MQTT_CMD_SLEEP || cmd.cmd_type == MQTT_CMD_TASK_COMPLETED) &&
-        system_service_get_current_power_mode() == POWER_MODE_LOW_POWER) {
-        remote_cmd_notify_sleep_release(from_retain);
+    if (cmd.cmd_type == MQTT_CMD_SLEEP ||
+        (cmd.cmd_type == MQTT_CMD_TASK_COMPLETED &&
+         system_service_get_current_power_mode() == POWER_MODE_LOW_POWER)) {
+        /* Guard against active async jobs / reboot / sleep-entry race: hold an
+         * inline job slot so remote_cmd_before_sleep() cannot cut power before
+         * retain-clear + 200 done finish publishing. */
+        if (!remote_cmd_try_begin_inline_sleep()) {
+            LOG_SVC_WARN("Sleep/task_completed rejected: remote_cmd busy or rebooting");
+            if (from_retain) {
+                remote_cmd_clear_retain_now();
+            }
+            (void)mqtt_control_cmd_send_response_ex(
+                &cmd, AICAM_ERROR_BUSY, 503,
+                "failed", "Device busy with active command or rebooting", response_topic);
+            return;
+        }
+        remote_cmd_record_request_id(cmd.request_id);
+        /* Clear broker retain BEFORE publishing terminal 200 done so cloud
+         * queue promotion cannot race our retain clear. */
+        if (from_retain) {
+            remote_cmd_clear_retain_now();
+        }
+        (void)mqtt_control_cmd_send_response(&cmd, AICAM_OK, response_topic);
+        (void)mqtt_service_execute_control_cmd(&cmd);
+        remote_cmd_end_inline_sleep();
+        remote_cmd_notify_sleep_release(AICAM_FALSE);
+        return;
     }
-    
+
     // Execute command
     result = mqtt_service_execute_control_cmd(&cmd);
     if (result == AICAM_OK) {
         remote_cmd_record_request_id(cmd.request_id);
     }
-    
-    // Send response
-    mqtt_control_cmd_send_response(&cmd, result, response_topic);
+
+    // Clear retain BEFORE sending terminal response
     if (from_retain) {
         remote_cmd_clear_retain_now();
     }
+    mqtt_control_cmd_send_response(&cmd, result, response_topic);
 }
 
 /* ==================== CLI Command Registration ==================== */

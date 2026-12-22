@@ -108,6 +108,16 @@ void remote_cmd_clear_retain_now(void);
 void remote_cmd_notify_sleep_release(aicam_bool_t from_retain);
 
 /**
+ * Atomically verify remote_cmd is idle and not entering sleep/reboot, then
+ * reserve an inline job slot so remote_cmd_before_sleep() waits until an
+ * inline sleep/task_completed retain-clear + ACK finishes publishing.
+ */
+aicam_bool_t remote_cmd_try_begin_inline_sleep(void);
+
+/** Release the inline job slot reserved by remote_cmd_try_begin_inline_sleep(). */
+void remote_cmd_end_inline_sleep(void);
+
+/**
  * Check whether a non-empty request_id was recently accepted/executed.
  * Read-only so commands rejected with 503/412 can be safely retried.
  */
