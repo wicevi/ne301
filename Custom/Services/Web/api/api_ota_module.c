@@ -31,13 +31,16 @@
 #include "wifi.h"
 #include "ota_bundle.h"
 #include "json_config_mgr.h"
+#include "stm32n6xx_hal.h"
 
-#define OTA_WRITE_BUF_SIZE 1024
+/* Align with NOR erase sector (FLASH_BLOCK_SIZE=4K); page program is 256B. */
+#define OTA_WRITE_BUF_SIZE 4096
 #define OTA_PRECHECK_DATA_SIZE 2048  // 2KB: 1KB OTA header + 1KB model package header
 #define OTA_TIMEOUT_MS (60 * 1000)   // idle timeout for OTA upload (no data received)
 #define OTA_BUNDLE_TIMEOUT_MS (10 * 60 * 1000)  // idle timeout for a bundle session (gaps between sub-uploads)
 /* ==================== Global Variables ==================== */
 static volatile aicam_bool_t g_ota_flash_erasing = AICAM_FALSE;
+static volatile aicam_bool_t g_ota_external_busy = AICAM_FALSE;
 static volatile uint32_t g_ota_last_activity_tick = 0;
 static volatile uint32_t g_ota_session_seq = 0;
 static volatile uint32_t g_ota_active_session_id = 0;
@@ -180,7 +183,7 @@ static void ota_finish_session_and_restore(uint32_t expected_session_id,
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
     if (expected_session_id == 0 || g_ota_active_session_id == expected_session_id) {
-        ota_set_upload_in_progress(AICAM_FALSE);
+        ota_set_upload_in_progress(g_ota_external_busy);
         g_ota_last_activity_tick = 0;
         g_ota_active_session_id = 0;
 
@@ -499,6 +502,16 @@ static int process_ota_header(ota_upload_ctx_t *ctx) {
     // 4. direct-address mode (bundle forced burn): validate against the
     //    prechecked bundle plan instead of the compiled-in partition table.
     //    Triple gate: session armed + type in plan + address is the one the
+    // 4. Power/battery gate applies to both direct bundle and normal uploads
+    {
+        ota_validation_result_t pwr_res = ota_validate_power_for_upgrade();
+        if (pwr_res != OTA_VALIDATION_OK) {
+            LOG_SVC_ERROR("OTA power validation failed: %s (%d)",
+                          ota_get_validation_result_string(pwr_res), pwr_res);
+            return -1;
+        }
+    }
+
     //    device itself resolved at precheck. No AB slots, no system state.
     if (ctx->direct_mode) {
         if (!g_bundle_session.active) {
@@ -548,10 +561,11 @@ static int process_ota_header(ota_upload_ctx_t *ctx) {
             return -1;
         }
 
-        // 4b. validate the system state
+        // 4b. validate the system state (includes live battery/power gate)
         val_res = ota_validate_system_state(ctx->fw_type_param);
         if (val_res != OTA_VALIDATION_OK) {
-            LOG_SVC_ERROR("System state validation failed: %d", val_res);
+            LOG_SVC_ERROR("System state validation failed: %s (%d)",
+                          ota_get_validation_result_string(val_res), val_res);
             return -1;
         }
     }
@@ -934,7 +948,7 @@ aicam_result_t ota_bundle_precheck_handler(http_handler_context_t *ctx)
         LOG_SVC_INFO("OTA bundle precheck: taking over stale session (page refresh / re-entry)");
     }
 
-    if (ota_is_upload_in_progress()) {
+    if (ota_is_upload_in_progress() || g_ota_external_busy) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "OTA upload in progress");
     }
 
@@ -1187,7 +1201,7 @@ aicam_result_t ota_bundle_begin_handler(http_handler_context_t *ctx)
                                   "No prechecked bundle (POST bundle/precheck first)");
     }
 
-    if (ota_is_upload_in_progress()) {
+    if (ota_is_upload_in_progress() || g_ota_external_busy) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "OTA upload in progress");
     }
 
@@ -1254,16 +1268,45 @@ aicam_result_t ota_bundle_begin_handler(http_handler_context_t *ctx)
     }
     if (request) cJSON_Delete(request);
 
-    if (!g_bundle_session.active) {
-        g_bundle_session.active = AICAM_TRUE;
-        /* Forced full-reflash semantics: OTA info is invalidated up front so
-         * the next boot rebuilds SystemState from the freshly burned layout
-         * (defaults to slot A = APP1/AI_1, matching the direct burn targets).
-         * Done here — not at the FSBL burn — so it also happens for bundles
-         * that exclude FSBL. */
-        upgrade_erase_ota_info();
-        LOG_SVC_INFO("OTA bundle session armed: forced direct burn, %u/%u entries (OTA info erased)",
-                     burn_count, g_bundle_session.header.entry_count);
+    {
+        ota_validation_result_t pwr_res = ota_validate_power_for_upgrade();
+        if (pwr_res != OTA_VALIDATION_OK) {
+            LOG_SVC_ERROR("OTA bundle begin rejected: %s (%d)",
+                          ota_get_validation_result_string(pwr_res), pwr_res);
+            return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                      "Insufficient battery for firmware upgrade");
+        }
+    }
+
+    /* Re-check under lock then arm active: closes race with remote_cmd
+     * claiming external busy between the earlier busy check and erase. */
+    {
+        uint32_t primask = __get_PRIMASK();
+        aicam_bool_t first_arm;
+        __disable_irq();
+        if (ota_is_upload_in_progress() || g_ota_external_busy) {
+            if (!primask) {
+                __enable_irq();
+            }
+            return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "OTA upload in progress");
+        }
+        first_arm = !g_bundle_session.active;
+        if (first_arm) {
+            g_bundle_session.active = AICAM_TRUE;
+        }
+        if (!primask) {
+            __enable_irq();
+        }
+        if (first_arm) {
+            /* Forced full-reflash semantics: OTA info is invalidated up front so
+             * the next boot rebuilds SystemState from the freshly burned layout
+             * (defaults to slot A = APP1/AI_1, matching the direct burn targets).
+             * Done here — not at the FSBL burn — so it also happens for bundles
+             * that exclude FSBL. */
+            upgrade_erase_ota_info();
+            LOG_SVC_INFO("OTA bundle session armed: forced direct burn, %u/%u entries (OTA info erased)",
+                         burn_count, g_bundle_session.header.entry_count);
+        }
     }
     g_bundle_session.last_activity = osKernelGetTickCount();
 
@@ -1411,7 +1454,7 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             return;
         }
 
-        if (ota_is_upload_in_progress()) {
+        if (ota_is_upload_in_progress() || g_ota_external_busy) {
             ota_send_response(c, API_ERROR_INVALID_REQUEST, "OTA already in progress");
             return;
         }
@@ -1455,7 +1498,7 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
 
         /* Claim the OTA session atomically BEFORE stopping services:
          *  - Publishing g_ota_last_activity_tick together with
-         *    g_ota_active_session_id and g_ota_upgrade_in_progress prevents
+         *    g_ota_active_session_id and ota_set_upload_in_progress(AICAM_TRUE) prevents
          *    ota_check_timeout() from seeing in_progress==TRUE with stale tick==0
          *    and immediately killing a brand-new upload when uptime > 60s.
          *  - Marking in_progress==TRUE before stopping AI/Camera blocks
@@ -1465,7 +1508,7 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
         {
             uint32_t primask = __get_PRIMASK();
             __disable_irq();
-            if (!ota_is_upload_in_progress()) {
+            if (!ota_is_upload_in_progress() && !g_ota_external_busy) {
                 session_id = ++g_ota_session_seq;
                 if (session_id == 0) {
                     session_id = ++g_ota_session_seq;
@@ -2173,7 +2216,7 @@ aicam_bool_t ota_check_timeout(void)
                 if (delta > (int32_t)OTA_TIMEOUT_MS) {
                     timed_out_session = g_ota_active_session_id;
                     elapsed = (uint32_t)delta;
-                    ota_set_upload_in_progress(AICAM_FALSE);
+                    ota_set_upload_in_progress(g_ota_external_busy);
                     g_ota_last_activity_tick = 0;
                     g_ota_active_session_id = 0;
 
@@ -2217,4 +2260,43 @@ void ota_reset_upload_state(void)
         LOG_SVC_WARN("Force resetting OTA upload state");
     }
     ota_finish_session_and_restore(0, AICAM_TRUE, AICAM_TRUE, AICAM_TRUE, "OTA state reset");
+}
+
+void ota_set_external_busy(aicam_bool_t busy)
+{
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+    g_ota_external_busy = busy ? AICAM_TRUE : AICAM_FALSE;
+    if (g_ota_external_busy) {
+        ota_set_upload_in_progress(AICAM_TRUE);
+    } else if (g_ota_active_session_id == 0) {
+        ota_set_upload_in_progress(AICAM_FALSE);
+    }
+    if (!primask) {
+        __enable_irq();
+    }
+}
+
+aicam_bool_t ota_try_claim_external_busy(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    aicam_bool_t ok;
+
+    __disable_irq();
+    ok = !(ota_is_upload_in_progress() || g_ota_external_busy ||
+           g_bundle_session.active);
+    if (ok) {
+        g_ota_external_busy = AICAM_TRUE;
+        ota_set_upload_in_progress(AICAM_TRUE);
+    }
+    if (!primask) {
+        __enable_irq();
+    }
+    return ok;
+}
+
+aicam_bool_t ota_is_bundle_active(void)
+{
+    return g_bundle_session.active;
 }

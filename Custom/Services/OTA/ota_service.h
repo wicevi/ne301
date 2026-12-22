@@ -228,8 +228,15 @@ typedef enum {
     OTA_VALIDATION_ERROR_PARTITION_FULL,
     OTA_VALIDATION_ERROR_SYSTEM_STATE,
     OTA_VALIDATION_ERROR_SIGNATURE_INVALID,
-    OTA_VALIDATION_ERROR_HARDWARE_INCOMPATIBLE
+    OTA_VALIDATION_ERROR_HARDWARE_INCOMPATIBLE,
+    /** Battery-powered and SoC below OTA_MIN_BATTERY_PERCENT_FOR_UPGRADE. */
+    OTA_VALIDATION_ERROR_INSUFFICIENT_POWER
 } ota_validation_result_t;
+
+/** Minimum battery % required to start OTA when power_supply_type is "battery". */
+#ifndef OTA_MIN_BATTERY_PERCENT_FOR_UPGRADE
+#define OTA_MIN_BATTERY_PERCENT_FOR_UPGRADE 30u
+#endif
 
 /**
  * @brief Validation options structure
@@ -262,6 +269,12 @@ ota_validation_result_t ota_validate_firmware_file(FirmwareType fw_type, const c
  * @return Validation result
  */
 ota_validation_result_t ota_validate_firmware_header(const firmware_header_t *header, FirmwareType fw_type, const ota_validation_options_t *options);
+
+/**
+ * @brief Validate power/battery state before upgrade (blocks low battery < 30%)
+ * @return Validation result
+ */
+ota_validation_result_t ota_validate_power_for_upgrade(void);
 
 /**
  * @brief Validate system state before upgrade

@@ -412,26 +412,19 @@ typedef struct {
     mqtt_base_config_t base_config;              // Persistable base configuration
     
     // Topic configuration
-    char data_receive_topic[MAX_TOPIC_LENGTH];    // Data receive topic
+    char data_receive_topic[MAX_TOPIC_LENGTH];    // Data receive topic (also control command topic)
     char data_report_topic[MAX_TOPIC_LENGTH];     // Data report topic
-    char status_topic[MAX_TOPIC_LENGTH];          // Status topic
-    char command_topic[MAX_TOPIC_LENGTH];         // Command topic
+    char status_topic[MAX_TOPIC_LENGTH];          // Optional custom state/presence topic (empty/"aicam/status" = auto-derive)
     
     // QoS configuration
     uint8_t data_receive_qos;                    // Data receive QoS (0-2)
     uint8_t data_report_qos;                     // Data report QoS (0-2)
     uint8_t status_qos;                          // Status QoS (0-2)
-    uint8_t command_qos;                         // Command QoS (0-2)
     
     // Auto subscription
     aicam_bool_t auto_subscribe_receive;         // Auto subscribe to receive topic
-    aicam_bool_t auto_subscribe_command;         // Auto subscribe to command topic
     
     // Message configuration
-    aicam_bool_t enable_status_report;           // Enable status reporting
-    uint32_t status_report_interval_ms;          // Status report interval (ms)
-    aicam_bool_t enable_heartbeat;               // Enable heartbeat
-    uint32_t heartbeat_interval_ms;              // Heartbeat interval (ms)
     uint8_t report_content;                      // Report content mode (mqtt_report_content_t)
 
     // Continuous AI telemetry
@@ -441,7 +434,27 @@ typedef struct {
     uint8_t telemetry_format;                    // Payload format (mqtt_telemetry_format_t)
     uint16_t telemetry_batch_ms;                 // Longest a beat waits in a batch (0 = off)
     uint16_t telemetry_batch_bytes;              // Batch payload cap in bytes
+
+    /* Remote command worker (config_report/update, ota_update). Default off:
+     * enable=0 rejects those jobs in any mode and keeps LP skip-subscribe
+     * (unless ota_rpt pending). listen_ms only applies when enable=1. */
+    aicam_bool_t remote_cmd_enable;              // Gate extended remote cmds + LP subscribe
+    uint32_t remote_cmd_listen_ms;               // Pre-sleep listen window (ms), enable only
+
+    /* Chunked MQTT image upload (splits JPEG >= chunk_threshold into chunk_size bytes). */
+    aicam_bool_t chunk_enable;                   // Enable chunked image upload
+    uint32_t chunk_threshold;                    // Image size threshold to trigger chunking (bytes)
+    uint32_t chunk_size;                         // Raw binary size per chunk (bytes)
 } mqtt_service_config_t;
+
+/* MQTT chunked upload defaults and bounds (bytes) */
+#define MQTT_CHUNK_ENABLE_DEFAULT       AICAM_TRUE
+#define MQTT_CHUNK_THRESHOLD_DEFAULT    (1024u * 1024u)       /* 1 MB */
+#define MQTT_CHUNK_THRESHOLD_MIN        (1024u)               /* 1 KB */
+#define MQTT_CHUNK_THRESHOLD_MAX        (2u * 1024u * 1024u)  /* 2 MB */
+#define MQTT_CHUNK_SIZE_DEFAULT         (100u * 1024u)        /* 100 KB */
+#define MQTT_CHUNK_SIZE_MIN             (1024u)               /* 1 KB */
+#define MQTT_CHUNK_SIZE_MAX             (512u * 1024u)        /* 512 KB */
 
 /**
  * @brief Continuous AI telemetry payload format

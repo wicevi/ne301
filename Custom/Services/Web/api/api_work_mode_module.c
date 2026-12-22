@@ -16,6 +16,7 @@
 #include "web_server.h"
 #include "json_config_mgr.h"
 #include "buffer_mgr.h"
+#include "remote_cmd.h"
 
 /* ==================== Internal Functions ==================== */
 
@@ -469,7 +470,9 @@ static aicam_result_t power_mode_switch_handler(http_handler_context_t* ctx) {
     
     // Switch power mode using new API
     aicam_result_t result = system_service_set_current_power_mode(new_mode, trigger_type);
-    if (result == AICAM_OK) {        
+    if (result == AICAM_OK) {
+        remote_cmd_publish_presence_mode_change(
+            (new_mode == POWER_MODE_LOW_POWER) ? AICAM_TRUE : AICAM_FALSE);
         api_response_success(ctx, NULL, "Power mode switched successfully");
     } else {  
         api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to switch power mode");

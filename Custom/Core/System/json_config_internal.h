@@ -331,23 +331,23 @@
 #define NVS_KEY_MQTT_RECV_TOPIC         "mqtt_t_recv"
 #define NVS_KEY_MQTT_REPORT_TOPIC       "mqtt_t_rpt"
 #define NVS_KEY_MQTT_STATUS_TOPIC       "mqtt_t_sts"
-#define NVS_KEY_MQTT_CMD_TOPIC          "mqtt_t_cmd"
 
 // QoS
 #define NVS_KEY_MQTT_RECV_QOS           "mqtt_q_recv"
 #define NVS_KEY_MQTT_REPORT_QOS         "mqtt_q_rpt"
 #define NVS_KEY_MQTT_STATUS_QOS         "mqtt_q_sts"
-#define NVS_KEY_MQTT_CMD_QOS            "mqtt_q_cmd"
 
 // Auto subscription
 #define NVS_KEY_MQTT_AUTO_SUB_RECV      "mqtt_as_rcv"
-#define NVS_KEY_MQTT_AUTO_SUB_CMD       "mqtt_as_cmd"
 
-// Status and heartbeat
-#define NVS_KEY_MQTT_ENABLE_STATUS      "mqtt_en_sts"
-#define NVS_KEY_MQTT_STATUS_INTERVAL    "mqtt_sts_iv"
-#define NVS_KEY_MQTT_ENABLE_HEARTBEAT   "mqtt_en_hb"
-#define NVS_KEY_MQTT_HEARTBEAT_INTERVAL "mqtt_hb_iv"
+// Remote command
+#define NVS_KEY_MQTT_REMOTE_CMD_ENABLE  "mqtt_rc_en"
+#define NVS_KEY_MQTT_REMOTE_CMD_LISTEN  "mqtt_rc_lsn"
+
+// Chunked image upload
+#define NVS_KEY_MQTT_CHUNK_ENABLE       "mqtt_chk_en"
+#define NVS_KEY_MQTT_CHUNK_THRESHOLD    "mqtt_chk_th"
+#define NVS_KEY_MQTT_CHUNK_SIZE         "mqtt_chk_sz"
 
 // Report content
 #define NVS_KEY_MQTT_REPORT_CONTENT     "mqtt_rpt_ct"

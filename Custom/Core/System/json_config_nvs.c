@@ -1685,10 +1685,6 @@ aicam_result_t json_config_save_mqtt_service_config_to_nvs(const mqtt_service_co
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save MQTT status topic to NVS");
 
-    result = json_config_nvs_write_string(NVS_KEY_MQTT_CMD_TOPIC, config->command_topic);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT command topic to NVS");
-
     result = json_config_nvs_write_uint8(NVS_KEY_MQTT_RECV_QOS, config->data_receive_qos);
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save MQTT data receive QoS to NVS");
@@ -1701,33 +1697,37 @@ aicam_result_t json_config_save_mqtt_service_config_to_nvs(const mqtt_service_co
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save MQTT status QoS to NVS");
 
-    result = json_config_nvs_write_uint8(NVS_KEY_MQTT_CMD_QOS, config->command_qos);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT command QoS to NVS");
-
     result = json_config_nvs_write_bool(NVS_KEY_MQTT_AUTO_SUB_RECV, config->auto_subscribe_receive);
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save MQTT auto subscribe receive to NVS");
 
-    result = json_config_nvs_write_bool(NVS_KEY_MQTT_AUTO_SUB_CMD, config->auto_subscribe_command);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT auto subscribe command to NVS");
+    aicam_result_t rc_res = json_config_nvs_write_bool(NVS_KEY_MQTT_REMOTE_CMD_ENABLE, config->remote_cmd_enable);
+    if (rc_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT remote_cmd_enable to NVS");
+        result = rc_res;
+    }
 
-    result = json_config_nvs_write_bool(NVS_KEY_MQTT_ENABLE_STATUS, config->enable_status_report);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT enable status report to NVS");
+    rc_res = json_config_nvs_write_uint32(NVS_KEY_MQTT_REMOTE_CMD_LISTEN, config->remote_cmd_listen_ms);
+    if (rc_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT remote_cmd_listen_ms to NVS");
+        result = rc_res;
+    }
 
-    result = json_config_nvs_write_uint32(NVS_KEY_MQTT_STATUS_INTERVAL, config->status_report_interval_ms);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT status report interval to NVS");
-
-    result = json_config_nvs_write_bool(NVS_KEY_MQTT_ENABLE_HEARTBEAT, config->enable_heartbeat);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT enable heartbeat to NVS");
-
-    result = json_config_nvs_write_uint32(NVS_KEY_MQTT_HEARTBEAT_INTERVAL, config->heartbeat_interval_ms);
-    if (result != AICAM_OK)
-        LOG_CORE_ERROR("Failed to save MQTT heartbeat interval to NVS");
+    aicam_result_t chunk_res = json_config_nvs_write_bool(NVS_KEY_MQTT_CHUNK_ENABLE, config->chunk_enable);
+    if (chunk_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT chunk_enable to NVS");
+        result = chunk_res;
+    }
+    chunk_res = json_config_nvs_write_uint32(NVS_KEY_MQTT_CHUNK_THRESHOLD, config->chunk_threshold);
+    if (chunk_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT chunk_threshold to NVS");
+        result = chunk_res;
+    }
+    chunk_res = json_config_nvs_write_uint32(NVS_KEY_MQTT_CHUNK_SIZE, config->chunk_size);
+    if (chunk_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT chunk_size to NVS");
+        result = chunk_res;
+    }
 
     // Do not overwrite an earlier field's failure status with this write's success
     aicam_result_t write_res = json_config_nvs_write_uint8(NVS_KEY_MQTT_REPORT_CONTENT, config->report_content);
@@ -3178,10 +3178,6 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
     if (result != AICAM_OK)
         json_config_nvs_write_string(NVS_KEY_MQTT_STATUS_TOPIC, config->mqtt_service.status_topic);
 
-    result = json_config_nvs_read_string(NVS_KEY_MQTT_CMD_TOPIC, config->mqtt_service.command_topic, sizeof(config->mqtt_service.command_topic));
-    if (result != AICAM_OK)
-        json_config_nvs_write_string(NVS_KEY_MQTT_CMD_TOPIC, config->mqtt_service.command_topic);
-
     result = json_config_nvs_read_uint32(NVS_KEY_MQTT_RECV_QOS, &temp_uint32);
     if (result == AICAM_OK)
         config->mqtt_service.data_receive_qos = (int)temp_uint32;
@@ -3200,47 +3196,62 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
     else
         json_config_nvs_write_uint32(NVS_KEY_MQTT_STATUS_QOS, (uint32_t)config->mqtt_service.status_qos);
 
-    result = json_config_nvs_read_uint32(NVS_KEY_MQTT_CMD_QOS, &temp_uint32);
-    if (result == AICAM_OK)
-        config->mqtt_service.command_qos = (int)temp_uint32;
-    else
-        json_config_nvs_write_uint32(NVS_KEY_MQTT_CMD_QOS, (uint32_t)config->mqtt_service.command_qos);
-
     result = json_config_nvs_read_bool(NVS_KEY_MQTT_AUTO_SUB_RECV, &temp_bool);
     if (result == AICAM_OK)
         config->mqtt_service.auto_subscribe_receive = temp_bool;
     else
         json_config_nvs_write_bool(NVS_KEY_MQTT_AUTO_SUB_RECV, config->mqtt_service.auto_subscribe_receive);
 
-    result = json_config_nvs_read_bool(NVS_KEY_MQTT_AUTO_SUB_CMD, &temp_bool);
+    result = json_config_nvs_read_bool(NVS_KEY_MQTT_REMOTE_CMD_ENABLE, &temp_bool);
     if (result == AICAM_OK)
-        config->mqtt_service.auto_subscribe_command = temp_bool;
+        config->mqtt_service.remote_cmd_enable = temp_bool;
     else
-        json_config_nvs_write_bool(NVS_KEY_MQTT_AUTO_SUB_CMD, config->mqtt_service.auto_subscribe_command);
+        json_config_nvs_write_bool(NVS_KEY_MQTT_REMOTE_CMD_ENABLE, config->mqtt_service.remote_cmd_enable);
 
-    result = json_config_nvs_read_bool(NVS_KEY_MQTT_ENABLE_STATUS, &temp_bool);
-    if (result == AICAM_OK)
-        config->mqtt_service.enable_status_report = temp_bool;
-    else
-        json_config_nvs_write_bool(NVS_KEY_MQTT_ENABLE_STATUS, config->mqtt_service.enable_status_report);
+    result = json_config_nvs_read_uint32(NVS_KEY_MQTT_REMOTE_CMD_LISTEN, &temp_uint32);
+    if (result == AICAM_OK) {
+        config->mqtt_service.remote_cmd_listen_ms = temp_uint32;
+        if (config->mqtt_service.remote_cmd_listen_ms > 15000u) {
+            config->mqtt_service.remote_cmd_listen_ms = 15000u;
+        }
+    } else {
+        json_config_nvs_write_uint32(NVS_KEY_MQTT_REMOTE_CMD_LISTEN,
+                                    config->mqtt_service.remote_cmd_listen_ms);
+    }
 
-    result = json_config_nvs_read_uint32(NVS_KEY_MQTT_STATUS_INTERVAL, &temp_uint32);
-    if (result == AICAM_OK)
-        config->mqtt_service.status_report_interval_ms = (int)temp_uint32;
-    else
-        json_config_nvs_write_uint32(NVS_KEY_MQTT_STATUS_INTERVAL, (uint32_t)config->mqtt_service.status_report_interval_ms);
+    result = json_config_nvs_read_bool(NVS_KEY_MQTT_CHUNK_ENABLE, &temp_bool);
+    if (result == AICAM_OK) {
+        config->mqtt_service.chunk_enable = temp_bool;
+    } else {
+        json_config_nvs_write_bool(NVS_KEY_MQTT_CHUNK_ENABLE,
+                                   config->mqtt_service.chunk_enable);
+    }
 
-    result = json_config_nvs_read_bool(NVS_KEY_MQTT_ENABLE_HEARTBEAT, &temp_bool);
-    if (result == AICAM_OK)
-        config->mqtt_service.enable_heartbeat = temp_bool;
-    else
-        json_config_nvs_write_bool(NVS_KEY_MQTT_ENABLE_HEARTBEAT, config->mqtt_service.enable_heartbeat);
+    result = json_config_nvs_read_uint32(NVS_KEY_MQTT_CHUNK_THRESHOLD, &temp_uint32);
+    if (result == AICAM_OK) {
+        if (temp_uint32 < MQTT_CHUNK_THRESHOLD_MIN) {
+            temp_uint32 = MQTT_CHUNK_THRESHOLD_MIN;
+        } else if (temp_uint32 > MQTT_CHUNK_THRESHOLD_MAX) {
+            temp_uint32 = MQTT_CHUNK_THRESHOLD_MAX;
+        }
+        config->mqtt_service.chunk_threshold = temp_uint32;
+    } else {
+        json_config_nvs_write_uint32(NVS_KEY_MQTT_CHUNK_THRESHOLD,
+                                     config->mqtt_service.chunk_threshold);
+    }
 
-    result = json_config_nvs_read_uint32(NVS_KEY_MQTT_HEARTBEAT_INTERVAL, &temp_uint32);
-    if (result == AICAM_OK)
-        config->mqtt_service.heartbeat_interval_ms = (int)temp_uint32;
-    else
-        json_config_nvs_write_uint32(NVS_KEY_MQTT_HEARTBEAT_INTERVAL, (uint32_t)config->mqtt_service.heartbeat_interval_ms);
+    result = json_config_nvs_read_uint32(NVS_KEY_MQTT_CHUNK_SIZE, &temp_uint32);
+    if (result == AICAM_OK) {
+        if (temp_uint32 < MQTT_CHUNK_SIZE_MIN) {
+            temp_uint32 = MQTT_CHUNK_SIZE_MIN;
+        } else if (temp_uint32 > MQTT_CHUNK_SIZE_MAX) {
+            temp_uint32 = MQTT_CHUNK_SIZE_MAX;
+        }
+        config->mqtt_service.chunk_size = temp_uint32;
+    } else {
+        json_config_nvs_write_uint32(NVS_KEY_MQTT_CHUNK_SIZE,
+                                     config->mqtt_service.chunk_size);
+    }
 
     result = json_config_nvs_read_uint8(NVS_KEY_MQTT_REPORT_CONTENT, &temp_uint8);
     if (result == AICAM_OK &&

@@ -129,6 +129,11 @@
     WEBHOOK_CA_GLOBALSIGN_R3 \
     WEBHOOK_CA_DIGICERT_G2
 
+const char *webhook_service_get_builtin_ca_bundle(void)
+{
+    return WEBHOOK_CA_BUNDLE;
+}
+
 #define WEBHOOK_CA_CERT_MAX_SIZE  (8 * 1024)
 
 static aicam_result_t webhook_build_tls_config(network_tls_config_t *tls_config, char **custom_ca)

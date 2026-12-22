@@ -257,6 +257,7 @@ C_SOURCES += ../Custom/Services/BleProv/ble_prov_config.c
 C_SOURCES += ../Custom/Services/BleProv/ct_prov_codec.c
 C_SOURCES += ../Custom/Services/BleProv/ct_prov_dispatch.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
+C_SOURCES += ../Custom/Services/RemoteCmd/remote_cmd.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video
 
@@ -832,6 +833,7 @@ C_INCLUDES += -I../Custom/Services/RTSP
 C_INCLUDES += -I../Custom/Services/Webhook
 C_INCLUDES += -I../Custom/Services/BleProv
 C_INCLUDES += -I../Custom/Services/Upload
+C_INCLUDES += -I../Custom/Services/RemoteCmd
 
 # Drivers - HAL & CMSIS
 C_INCLUDES += -I../Drivers/STM32N6xx_HAL_Driver/Inc

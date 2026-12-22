@@ -313,23 +313,16 @@
         .data_receive_topic = "aicam/data/receive",
         .data_report_topic = "aicam/data/report",
         .status_topic = "aicam/status",
-        .command_topic = "aicam/command",
         
         // QoS configuration
         .data_receive_qos = 0,
         .data_report_qos = 0,
         .status_qos = 0,
-        .command_qos = 0,
         
         // Auto subscription
         .auto_subscribe_receive = AICAM_TRUE,
-        .auto_subscribe_command = AICAM_TRUE,
         
         // Message configuration
-        .enable_status_report = AICAM_TRUE,
-        .status_report_interval_ms = 60000,
-        .enable_heartbeat = AICAM_TRUE,
-        .heartbeat_interval_ms = 30000,
         .report_content = MQTT_REPORT_CONTENT_FULL,
 
         // Continuous AI telemetry
@@ -338,7 +331,14 @@
         .telemetry_qos = 0,
         .telemetry_format = MQTT_TELEMETRY_FORMAT_JSON,
         .telemetry_batch_ms = 0,
-        .telemetry_batch_bytes = MQTT_TELEMETRY_BATCH_BYTES_DEFAULT
+        .telemetry_batch_bytes = MQTT_TELEMETRY_BATCH_BYTES_DEFAULT,
+
+        .remote_cmd_enable = AICAM_FALSE,
+        .remote_cmd_listen_ms = 3000,
+
+        .chunk_enable = MQTT_CHUNK_ENABLE_DEFAULT,
+        .chunk_threshold = MQTT_CHUNK_THRESHOLD_DEFAULT,
+        .chunk_size = MQTT_CHUNK_SIZE_DEFAULT,
     }
  };
 

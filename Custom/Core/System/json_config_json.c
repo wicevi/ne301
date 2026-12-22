@@ -722,20 +722,42 @@ static void parse_mqtt_service(cJSON *json, mqtt_service_config_t *cfg)
     // Extended MQTT service configuration
     json_get_string(json, "data_receive_topic", cfg->data_receive_topic, sizeof(cfg->data_receive_topic));
     json_get_string(json, "data_report_topic", cfg->data_report_topic, sizeof(cfg->data_report_topic));
-    json_get_string(json, "status_topic", cfg->status_topic, sizeof(cfg->status_topic));
-    json_get_string(json, "command_topic", cfg->command_topic, sizeof(cfg->command_topic));
+    {
+        cJSON *status_item = cJSON_GetObjectItem(json, "status_topic");
+        if (cJSON_IsString(status_item) && status_item->valuestring != NULL) {
+            if (strchr(status_item->valuestring, '#') == NULL &&
+                strchr(status_item->valuestring, '+') == NULL) {
+                strncpy(cfg->status_topic, status_item->valuestring, sizeof(cfg->status_topic) - 1);
+                cfg->status_topic[sizeof(cfg->status_topic) - 1] = '\0';
+            } else {
+                LOG_CORE_WARN("Ignoring imported MQTT status_topic with wildcards");
+            }
+        }
+    }
 
     json_get_uint8(json, "data_receive_qos", &cfg->data_receive_qos);
     json_get_uint8(json, "data_report_qos", &cfg->data_report_qos);
     json_get_uint8(json, "status_qos", &cfg->status_qos);
-    json_get_uint8(json, "command_qos", &cfg->command_qos);
 
     json_get_bool(json, "auto_subscribe_receive", &cfg->auto_subscribe_receive);
-    json_get_bool(json, "auto_subscribe_command", &cfg->auto_subscribe_command);
-    json_get_bool(json, "enable_status_report", &cfg->enable_status_report);
-    json_get_uint32(json, "status_report_interval_ms", &cfg->status_report_interval_ms);
-    json_get_bool(json, "enable_heartbeat", &cfg->enable_heartbeat);
-    json_get_uint32(json, "heartbeat_interval_ms", &cfg->heartbeat_interval_ms);
+    json_get_bool(json, "remote_cmd_enable", &cfg->remote_cmd_enable);
+    json_get_uint32(json, "remote_cmd_listen_ms", &cfg->remote_cmd_listen_ms);
+    if (cfg->remote_cmd_listen_ms > 15000u) {
+        cfg->remote_cmd_listen_ms = 15000u;
+    }
+    json_get_bool(json, "chunk_enable", &cfg->chunk_enable);
+    json_get_uint32(json, "chunk_threshold", &cfg->chunk_threshold);
+    if (cfg->chunk_threshold < MQTT_CHUNK_THRESHOLD_MIN) {
+        cfg->chunk_threshold = MQTT_CHUNK_THRESHOLD_MIN;
+    } else if (cfg->chunk_threshold > MQTT_CHUNK_THRESHOLD_MAX) {
+        cfg->chunk_threshold = MQTT_CHUNK_THRESHOLD_MAX;
+    }
+    json_get_uint32(json, "chunk_size", &cfg->chunk_size);
+    if (cfg->chunk_size < MQTT_CHUNK_SIZE_MIN) {
+        cfg->chunk_size = MQTT_CHUNK_SIZE_MIN;
+    } else if (cfg->chunk_size > MQTT_CHUNK_SIZE_MAX) {
+        cfg->chunk_size = MQTT_CHUNK_SIZE_MAX;
+    }
     json_get_uint8(json, "report_content", &cfg->report_content);
     if (cfg->report_content > MQTT_REPORT_CONTENT_METADATA_ONLY) {
         cfg->report_content = MQTT_REPORT_CONTENT_FULL;  // normalize unknown imported values
@@ -1469,19 +1491,17 @@ static cJSON *serialize_mqtt_service(const mqtt_service_config_t *cfg)
     cJSON_AddStringToObject(json, "data_receive_topic", cfg->data_receive_topic);
     cJSON_AddStringToObject(json, "data_report_topic", cfg->data_report_topic);
     cJSON_AddStringToObject(json, "status_topic", cfg->status_topic);
-    cJSON_AddStringToObject(json, "command_topic", cfg->command_topic);
 
     cJSON_AddNumberToObject(json, "data_receive_qos", cfg->data_receive_qos);
     cJSON_AddNumberToObject(json, "data_report_qos", cfg->data_report_qos);
     cJSON_AddNumberToObject(json, "status_qos", cfg->status_qos);
-    cJSON_AddNumberToObject(json, "command_qos", cfg->command_qos);
 
     cJSON_AddBoolToObject(json, "auto_subscribe_receive", cfg->auto_subscribe_receive);
-    cJSON_AddBoolToObject(json, "auto_subscribe_command", cfg->auto_subscribe_command);
-    cJSON_AddBoolToObject(json, "enable_status_report", cfg->enable_status_report);
-    cJSON_AddNumberToObject(json, "status_report_interval_ms", cfg->status_report_interval_ms);
-    cJSON_AddBoolToObject(json, "enable_heartbeat", cfg->enable_heartbeat);
-    cJSON_AddNumberToObject(json, "heartbeat_interval_ms", cfg->heartbeat_interval_ms);
+    cJSON_AddBoolToObject(json, "remote_cmd_enable", cfg->remote_cmd_enable);
+    cJSON_AddNumberToObject(json, "remote_cmd_listen_ms", cfg->remote_cmd_listen_ms);
+    cJSON_AddBoolToObject(json, "chunk_enable", cfg->chunk_enable);
+    cJSON_AddNumberToObject(json, "chunk_threshold", cfg->chunk_threshold);
+    cJSON_AddNumberToObject(json, "chunk_size", cfg->chunk_size);
     cJSON_AddNumberToObject(json, "report_content", cfg->report_content);
     cJSON_AddBoolToObject(json, "telemetry_enabled", cfg->telemetry_enabled);
     cJSON_AddStringToObject(json, "telemetry_topic", cfg->telemetry_topic);

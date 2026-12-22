@@ -2275,8 +2275,6 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
     int msg_id = -1;
 
     if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-        const uint32_t threshold = 1024u * 1024u;
-
         /* Load AI result from persisted file if present */
         mqtt_ai_result_t ai_from_disk;
         aicam_bool_t ai_owned = AICAM_FALSE;
@@ -2286,12 +2284,7 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
             ai_owned = AICAM_TRUE;
         }
 
-        int rc;
-        if (m.size < threshold) {
-            rc = mqtt_service_publish_image_with_ai(NULL, jpeg, jpeg_size, &m, ai_ptr);
-        } else {
-            rc = mqtt_service_publish_image_chunked(NULL, jpeg, jpeg_size, &m, ai_ptr, 100 * 1024);
-        }
+        int rc = mqtt_service_publish_image_auto(NULL, jpeg, jpeg_size, &m, ai_ptr, 0);
         if (ai_owned) {
             mqtt_service_release_ai_result(&ai_from_disk);
         }
@@ -2610,8 +2603,6 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
             return AICAM_OK;
         }
         if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-            const uint32_t threshold = 1024u * 1024u;
-
             /* AI result: use caller-provided, or load from persisted file */
             mqtt_ai_result_t ai_from_disk;
             aicam_bool_t ai_owned = AICAM_FALSE;
@@ -2623,12 +2614,7 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                 }
             }
 
-            int rc;
-            if (m.size < threshold) {
-                rc = mqtt_service_publish_image_with_ai(NULL, jpeg, m.size, &m, ai_ptr);
-            } else {
-                rc = mqtt_service_publish_image_chunked(NULL, jpeg, m.size, &m, ai_ptr, 100 * 1024);
-            }
+            int rc = mqtt_service_publish_image_auto(NULL, jpeg, m.size, &m, ai_ptr, 0);
             if (ai_owned) {
                 mqtt_service_release_ai_result(&ai_from_disk);
             }
@@ -2872,7 +2858,19 @@ static void do_flush_pass(void)
                 aicam_result_t pr = record_publish_mqtt(fs, ids[i], &mid);
                 if (pr == AICAM_OK) {
                     int am = 0;
-                    if (mqtt_service_get_acked_msg_id(&am, FLUSH_ACK_TIMEOUT_MS) == AICAM_OK) {
+                    aicam_bool_t matched = AICAM_FALSE;
+                    uint64_t ack_dl = rtc_get_uptime_ms() + FLUSH_ACK_TIMEOUT_MS;
+                    while (rtc_get_uptime_ms() < ack_dl) {
+                        uint64_t rem = ack_dl - rtc_get_uptime_ms();
+                        if (mqtt_service_get_acked_msg_id(&am, (uint32_t)rem) != AICAM_OK) {
+                            break;
+                        }
+                        if (am == -1 || am == mid) {
+                            matched = AICAM_TRUE;
+                            break;
+                        }
+                    }
+                    if (matched) {
                         (void)move_record(fs, ids[i], RECORD_STATE_PENDING, RECORD_STATE_SENT);
                         ctx.successes++;
                     } else { record_mark_failed(fs, ids[i], "ack_timeout"); ctx.failures++; }
@@ -3484,10 +3482,7 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
             }
         }
         if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-            const uint32_t threshold = 1024u * 1024u;
-            int rc = (jpeg_size < threshold)
-                ? mqtt_service_publish_image_with_ai(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result)
-                : mqtt_service_publish_image_chunked(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result, 100 * 1024);
+            int rc = mqtt_service_publish_image_auto(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result, 0);
             if (rc >= 0) {
                 uint32_t puback_timeout = 5000 + (jpeg_size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;

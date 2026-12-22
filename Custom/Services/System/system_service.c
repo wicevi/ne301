@@ -32,6 +32,7 @@
 #include "cJSON.h"
 #include "webhook_service.h"
 #include "upload_coordinator.h"
+#include "remote_cmd.h"
 #include "wake_scheduler.h"
 #include "ota_service.h"
 #include "Services/Video/video_stream_hub.h"
@@ -2276,6 +2277,15 @@ static aicam_result_t prepare_for_sleep(void)
      * tombstone" - leaving .idx entries pointing at gone .json (stale PENDING,
      * upload retried forever). flush_active is set by do_flush_pass/drain. */
     (void)system_service_wait_upload_before_sleep(30000);
+    /* remote_cmd: listen window (if enabled) then wait for in-flight jobs.
+     * Fast-returns when feature off and idle — no LP timing impact.
+     * If still busy (e.g. OTA flash), abort sleep so we do not tear down
+     * networking / power mid-write. */
+    if (remote_cmd_before_sleep() == AICAM_ERROR_TIMEOUT) {
+        LOG_SVC_WARN("Aborting sleep: remote_cmd still busy");
+        remote_cmd_allow_submits();
+        return AICAM_ERROR_BUSY;
+    }
 
     // Stop BLE provisioning before network teardown / sleep so any active link
     // disconnects cleanly and pending bond writes finish before power-down.
@@ -2494,6 +2504,15 @@ static aicam_result_t prepare_for_sleep(void)
 
      LOG_SVC_INFO("Entering sleep mode: wakeup=0x%08lX, power=0x%08lX, duration=%lu",
                   wakeup_flags, switch_bits, sleep_sec);
+
+     /* If this session armed a CT-Remote/1 LWT (e.g. live switch from full_speed
+      * to low_power) and we are not handing off to Si91x remote wakeup, send a
+      * clean MQTT DISCONNECT before power-down so LWT never overwrites "sleeping". */
+     if (!remote_wakeup_ok && mqtt_service_is_connected() && mqtt_service_is_lwt_armed()) {
+         LOG_SVC_INFO("Disconnecting MQTT cleanly before sleep to suppress LWT");
+         (void)mqtt_service_disconnect();
+         osDelay(50);
+     }
      
      // Enter sleep mode via U0 module with RTC alarms
      int ret = u0_module_enter_sleep_mode_ex(wakeup_flags, switch_bits, sleep_sec,
@@ -3392,7 +3411,16 @@ aicam_bool_t system_service_requires_only_essential_services(wakeup_source_type_
      uint32_t duration = g_system_service_ctx.pending_sleep_duration;
      g_system_service_ctx.pending_sleep_duration = 0;
 
-     return enter_sleep_mode(duration);
+     aicam_result_t sleep_r = enter_sleep_mode(duration);
+     /* remote_cmd still busy (e.g. mid-OTA): keep pending so the main loop
+      * retries (~100ms). Giving up would leave the device awake forever
+      * until another sleep trigger — same stuck outcome, so keep trying. */
+     if (sleep_r == AICAM_ERROR_BUSY) {
+         g_system_service_ctx.sleep_pending = true;
+         g_system_service_ctx.pending_sleep_duration = duration;
+         LOG_SVC_WARN("Sleep deferred (busy); will retry");
+     }
+     return sleep_r;
  }
 
 /**
@@ -4438,8 +4466,7 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     if (mqtt_available && mqtt_service_is_connected()) {
         LOG_SVC_INFO("[TIMING] MQTT connected - publishing report");
         
-        // Determine upload method based on image size
-        const uint32_t size_threshold = 1024 * 1024; // 1MB
+        // Publish report (metadata-only or single/chunked per MQTT chunk config)
         int mqtt_result;
         uint64_t upload_start_time = rtc_get_uptime_ms();
         
@@ -4465,54 +4492,26 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                              mqtt_result, (unsigned long)upload_duration);
                 upload_result = AICAM_ERROR;
             }
-        } else if (jpeg_size < size_threshold) {
-            // Small image - single upload
-            LOG_SVC_INFO("[TIMING] Using single upload (size: %u bytes)", jpeg_size);
-            mqtt_result = mqtt_service_publish_image_with_ai(
-                NULL, // Use default topic
-                jpeg_buffer,
-                jpeg_size,
-                &metadata,
-                ai_result_ptr
-            );
-            uint64_t upload_end_time = rtc_get_uptime_ms();
-            uint64_t upload_duration = upload_end_time - upload_start_time;
-
-            if (mqtt_result >= 0) {
-                LOG_SVC_INFO("[TIMING] Image uploaded successfully (msg_id: %d, upload duration: %lu ms)",
-                            mqtt_result, (unsigned long)upload_duration);
-                upload_result = AICAM_OK;
-                mqtt_uploaded = AICAM_TRUE;
-            } else {
-                LOG_SVC_ERROR("[TIMING] Image upload failed: %d (upload duration: %lu ms)", 
-                             mqtt_result, (unsigned long)upload_duration);
-                upload_result = AICAM_ERROR;
-            }
         } else {
-            // Large image - chunked upload
-            uint32_t actual_chunk_size = (chunk_size > 0) ? chunk_size : (100 * 1024); // Default 100KB
-            LOG_SVC_INFO("[TIMING] Using chunked upload (size: %u bytes, chunk: %u bytes)", 
-                        jpeg_size, actual_chunk_size);
-            
-            mqtt_result = mqtt_service_publish_image_chunked(
+            mqtt_result = mqtt_service_publish_image_auto(
                 NULL,
                 jpeg_buffer,
                 jpeg_size,
                 &metadata,
                 ai_result_ptr,
-                actual_chunk_size
+                chunk_size
             );
             uint64_t upload_end_time = rtc_get_uptime_ms();
             uint64_t upload_duration = upload_end_time - upload_start_time;
 
-            if (mqtt_result > 0) {
-                LOG_SVC_INFO("[TIMING] Image uploaded in %d chunks (upload duration: %lu ms)",
-                            mqtt_result, (unsigned long)upload_duration);
+            if (mqtt_result >= 0) {
+                LOG_SVC_INFO("[TIMING] Image uploaded successfully (msg_id: %d, size: %u bytes, upload duration: %lu ms)",
+                            mqtt_result, jpeg_size, (unsigned long)upload_duration);
                 upload_result = AICAM_OK;
                 mqtt_uploaded = AICAM_TRUE;
             } else {
-                LOG_SVC_ERROR("[TIMING] Chunked upload failed: %d (upload duration: %lu ms)", 
-                             mqtt_result, (unsigned long)upload_duration);
+                LOG_SVC_ERROR("[TIMING] Image upload failed: %d (size: %u bytes, upload duration: %lu ms)",
+                             mqtt_result, jpeg_size, (unsigned long)upload_duration);
                 upload_result = AICAM_ERROR;
             }
         }

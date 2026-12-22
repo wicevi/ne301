@@ -21,6 +21,7 @@
 #include "webhook_service.h"
 #include "upload_coordinator.h"
 #include "ble_prov_service.h"
+#include "remote_cmd.h"
 #include "Services/Video/video_stream_hub.h"
 #include "cmsis_os2.h"
 
@@ -269,6 +270,21 @@ static const service_module_t g_service_registry[] = {
         .required_in_low_power = AICAM_TRUE,
         .depends_on = {"communication_service"},
         .depends_count = 1
+    },
+    {
+        .name = "remote_cmd",
+        .state = SERVICE_STATE_UNINITIALIZED,
+        .init_func = remote_cmd_init,
+        .start_func = remote_cmd_start,
+        .stop_func = remote_cmd_stop,
+        .deinit_func = remote_cmd_deinit,
+        .get_state_func = remote_cmd_get_state,
+        .config = NULL,
+        .auto_start = AICAM_TRUE,
+        .init_priority = 12,
+        .required_in_low_power = AICAM_TRUE,
+        .depends_on = {""},
+        .depends_count = 0
     },
     {
         .name = "upload_coordinator",
@@ -686,6 +702,13 @@ aicam_result_t service_start(void)
      * web - must come up, so we never skip communication there. */
     aicam_bool_t need_network = upload_coordinator_needs_network();
     aicam_bool_t essential_only = system_service_requires_only_essential_services(current_wakeup_source);
+    /* OTA boot_confirmed must bring MQTT up even if upload would skip — but
+     * only on LP essential-only wakes that would otherwise skip networking, so
+     * full-speed boots or already-networked wakes never consume wake_tries. */
+    if (current_power_mode == POWER_MODE_LOW_POWER && essential_only && !need_network &&
+        remote_cmd_ota_pending_should_wake()) {
+        need_network = AICAM_TRUE;
+    }
     aicam_bool_t skip_network_services =
         (current_power_mode == POWER_MODE_LOW_POWER) && essential_only && !need_network;
     g_network_services_skipped = skip_network_services;   /* read by system_service at sleep time */
