@@ -36,7 +36,7 @@ static void add_scan(const char *ssid, int32_t rssi, uint32_t channel)
 static void add_scan_spread(size_t n)
 {
     for (size_t i = 0; i < n; i++) {
-        char ssid[16];
+        char ssid[32];
 
         snprintf(ssid, sizeof(ssid), "net-%02zu", i);
         add_scan(ssid, -(int32_t)(30 + ((i * 7) % 60)), 1 + (uint32_t)(i % 11));
