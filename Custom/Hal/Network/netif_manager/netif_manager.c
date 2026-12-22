@@ -16,21 +16,26 @@
 #include "mm_halow_netif.h"
 #include "w5500_netif.h"
 #include "eg912u_gl_netif.h"
-#include "cat1.h"
 #include "ms_modem.h"
 #include "drtc.h"
+#include "icmp_client.h"
+#if ENABLE_DEBUG_CLI
 #include "iperf_test.h"
+#endif
+#if ENABLE_TEST_MODULES
 #include "ms_mqtt_client_test.h"
 #include "ms_network_test.h"
 #include "http_client_test.h"
 #include "aws_capture.h"
-#include "icmp_client.h"
+#endif
 #include "netif_manager.h"
 #include "usb_rndis_netif.h"
 #include "usb_cherry.h"
 #include "wifi.h"
 #include "sl_rsi_ble.h"
+#if ENABLE_TEST_MODULES
 #include "rtmp_push_test.h"
+#endif
 #include "json_config_mgr.h"
 
 /* nm_sntp_apply_config() takes rows sized NM_SNTP_SERVER_NAME_MAX_LEN; the
@@ -448,6 +453,7 @@ static void netif_cli_halow_dpp_cb(const mm_halow_dpp_evt_info_t *info, void *us
 #endif
 
 #if NETIF_WIFI_HALOW_IS_ENABLE
+#if ENABLE_DEBUG_CLI
 static int halow_cli_parse_mcs(const char *s, int8_t *out)
 {
     if (s == NULL || out == NULL) {
@@ -505,6 +511,7 @@ static int halow_cli_parse_gi(const char *s, int8_t *out)
     }
     return -1;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static void halow_print_rate_info_lines(const halow_wireless_config_t *hc)
 {
@@ -545,8 +552,10 @@ static int netif_manager_cmd(int argc, char* argv[])
 {
     int ret = 0;
     char *if_name = NULL;
+#if ENABLE_DEBUG_CLI
     uint8_t enable = 1;
     sl_net_wakeup_mode_t wakeup_mode = WAKEUP_MODE_NORMAL;
+#endif
     netif_info_t *if_info_list = NULL;
     netif_config_t if_cfg = {0};
     wireless_scan_result_t *scan_result = NULL;
@@ -733,6 +742,7 @@ static int netif_manager_cmd(int argc, char* argv[])
         }
         // Enable configuration
         ret = nm_set_netif_cfg(if_name, &if_cfg);
+#if ENABLE_DEBUG_CLI
     } else if (strcmp(argv[2], "error_test") == 0) {
         if (strcmp(if_name, NETIF_NAME_WIFI_STA) && strcmp(if_name, NETIF_NAME_WIFI_AP) && strcmp(if_name, NETIF_NAME_ETH_WAN)) {
             LOG_SIMPLE("Only wl/ap/wn support error_test cmd\r\n");
@@ -861,6 +871,7 @@ static int netif_manager_cmd(int argc, char* argv[])
             return -1;
         }
         ret = sl_net_nwp_print_thread_pc((argc > 3) ? (uint8_t)atoi(argv[3]) : 0);
+#endif /* ENABLE_DEBUG_CLI */
     } else if (strcmp(argv[2], "scan") == 0) {
         if (strcmp(if_name, NETIF_NAME_WIFI_STA) && strcmp(if_name, NETIF_NAME_WIFI_AP)
 #if NETIF_WIFI_HALOW_IS_ENABLE
@@ -911,6 +922,7 @@ static int netif_manager_cmd(int argc, char* argv[])
             return -1;
         }
         ret = mm_halow_list_regdomains();
+#if ENABLE_DEBUG_CLI
     } else if (strcmp(argv[2], "txpwr") == 0) {
         if (strcmp(if_name, NETIF_NAME_WIFI_HALOW) != 0 || argc < 4) {
             LOG_SIMPLE("Usage: ifconfig hw txpwr <dbm|0>\r\n");
@@ -965,6 +977,7 @@ static int netif_manager_cmd(int argc, char* argv[])
         }
         if (argc > 4) ndp = (uint8_t)atoi(argv[4]);
         ret = mm_halow_set_scan_config((uint32_t)atoi(argv[3]), ndp);
+#endif /* ENABLE_DEBUG_CLI */
     } else if (strcmp(argv[2], "version") == 0) {
         if (strcmp(if_name, NETIF_NAME_WIFI_HALOW) != 0) {
             LOG_SIMPLE("Only hw supports version cmd\r\n");
@@ -1316,21 +1329,24 @@ void netif_manager_register_commands(void)
 {
     wifi_mode_process();
     driver_cmd_register_callback("ifconfig", ifconfig_cmd_register);
-#if USE_OLD_CAT1
-    driver_cmd_register_callback(CAT1_DEVICE_NAME, cat1_cmd_register);
-#endif
+    icmp_client_register();
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback("modem", modem_device_register);
     iperf_test_register();
+#endif
+#if ENABLE_TEST_MODULES
     ms_mqtt_client_test_register();
     ms_network_test_register();
     http_client_test_register();
     aws_capture_register();
-    icmp_client_register();
+#endif
     wifi_register();
 #ifdef SLI_SI91X_ENABLE_BLE
     driver_cmd_register_callback("ble", sl_ble_test_commands_register);
 #endif
+#if ENABLE_TEST_MODULES
     driver_cmd_register_callback("rtmp_test", rtmp_push_test_register_commands);
+#endif
 }
 
 /// @brief Register network interface manager to system

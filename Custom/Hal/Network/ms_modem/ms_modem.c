@@ -1448,6 +1448,7 @@ modem_state_t modem_device_get_state(void)
     return modem_state;
 }
 
+#if ENABLE_DEBUG_CLI
 static int modem_net_ppp_recv_callback(uint8_t *p_data, uint16_t len)
 {
     LOG_SIMPLE("ppp_recv_callback: %d.\r\n", len);
@@ -1570,3 +1571,6 @@ void modem_device_register(void)
 {
     debug_cmdline_register(modem_cmd_table, sizeof(modem_cmd_table) / sizeof(modem_cmd_table[0]));
 }
+#else
+void modem_device_register(void) {}
+#endif /* ENABLE_DEBUG_CLI */

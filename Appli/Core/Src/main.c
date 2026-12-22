@@ -19,44 +19,28 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "cmsis_os2.h"
-#include "adc.h"
-#include "csi.h"
-#include "dma2d.h"
 #include "gpdma.h"
 #include "hpdma.h"
-#include "i2c.h"
-#include "icache.h"
-#include "iwdg.h"
-#include "ramcfg.h"
-#include "rtc.h"
-#include "jpeg.h"
-#include "sai.h"
-#include "sdmmc.h"
-#include "spi.h"
-#include "tim.h"
 #include "usart.h"
-#include "venc.h"
 #include "gpio.h"
 #include "npu_cache.h"
-#include "stm32n6570_discovery_xspi.h"
-#include "usart.h"
 #include "debug.h"
 #include "framework.h"
 #include "driver_core.h"
+#if ENABLE_TEST_MODULES
 #include "driver_test.h"
+#endif
 #include "../FSBL/Core/Inc/xspim.h"
 #include "rng.h"
-#include "mm_hal_common.h"
 #include "core_init.h"
 #include "service_init.h"
 #include "drtc.h"
 #include "wdg.h"
-#include "wifi.h" 
+#include "wifi.h"
 #include "crc.h"
 #ifdef TX_INCLUDE_USER_DEFINE_FILE
 #include "tx_user.h"
 #endif
-#define IS_IRQ_MODE()     (__get_IPSR() != 0U)
 
 extern int __uncached_bss_start__;
 extern int __uncached_bss_end__;
@@ -587,7 +571,9 @@ static void SystemIsolation_Config(void)
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_DCMIPP , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_ADC12, RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_VENC   , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_SAI1   , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
+#endif
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_SAES    , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_RNG    , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_PKA    , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);

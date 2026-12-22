@@ -1332,6 +1332,7 @@ aicam_bool_t service_wait_event_quiet(uint32_t flags, aicam_bool_t wait_all, uin
 
 /* ==================== Debug Helper Functions ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief Debug helper: Print current service ready flags status
  */
@@ -1371,3 +1372,6 @@ void service_debug_register_commands(void)
         debug_register_commands(&service_debug_cmd_table[i], 1);
     }
 }
+#else
+void service_debug_register_commands(void) {}
+#endif /* ENABLE_DEBUG_CLI */

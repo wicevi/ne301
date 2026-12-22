@@ -1086,6 +1086,7 @@ aicam_result_t video_node_set_config(video_node_t *node, const video_node_config
 
 /* ==================== Video Pipeline Status Command ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief Get node type name string
  */
@@ -1330,4 +1331,7 @@ void video_pipeline_register_commands(void)
     debug_register_commands(video_pipeline_cmd_table, 
                             sizeof(video_pipeline_cmd_table) / sizeof(video_pipeline_cmd_table[0]));
 }
+#else
+void video_pipeline_register_commands(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 

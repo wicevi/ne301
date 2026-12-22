@@ -111,6 +111,7 @@ static const sl_wifi_device_configuration_t transmit_test_configuration = {
 static int wifi_ant_flag = 0;
 static int wifi_update_flag = 0;
 static uint32_t wifi_update_times = 0;
+#if ENABLE_DEBUG_CLI
 const sl_wifi_data_rate_t rate               = SL_WIFI_DATA_RATE_6;
 const sl_wifi_request_tx_test_info_t default_tx_test_info = {
   .enable      = 1,
@@ -145,6 +146,7 @@ const sl_wifi_request_tx_test_info_t default_tx_test_info = {
   .sigb_compression_field = 0,
 #endif
 };
+#endif /* ENABLE_DEBUG_CLI */
 /************************** ncp Transmit Test Configuration end****************************/
 
 static const sl_wifi_device_configuration_t firmware_update_configuration = {
@@ -849,6 +851,7 @@ static int wifi_update_cmd(int argc, char* argv[])
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int wifi_test_cmd(int argc, char* argv[]) 
 {
     storage_nvs_write(NVS_FACTORY, NVS_KEY_WIFI_MODE, WIFI_MODE_TX_TEST, strlen(WIFI_MODE_TX_TEST));
@@ -1155,9 +1158,11 @@ static int wifi_ap_clients_cmd(int argc, char *argv[])
     }
     return 0;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 debug_cmd_reg_t wifi_cmd_table[] = {
     {"wifiup",     "WiFi update.",      wifi_update_cmd},
+#if ENABLE_DEBUG_CLI
     {"wifitest",   "WiFi test.",        wifi_test_cmd},
     {"wifi_set_antenna",  "WiFi set antenna.",       wifi_set_antenna_cmd},
     {"wifi_transmit_test_start",  "WiFi transmit test start.",       wifi_transmit_test_start_cmd},
@@ -1165,6 +1170,7 @@ debug_cmd_reg_t wifi_cmd_table[] = {
     // {"wifi_ant",  "WiFi antenna test <start|stop>",      wifi_ant_cmd},
     {"wifispi", "wifi spi <hexdata> [count]", wifi_cmd_spi},
     {"wifi_ap_clients", "Show AP associated clients + DHCP leases.", wifi_ap_clients_cmd},
+#endif /* ENABLE_DEBUG_CLI */
 };
 
 

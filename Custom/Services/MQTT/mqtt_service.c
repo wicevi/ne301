@@ -140,7 +140,9 @@ typedef struct {
 
 static mqtt_service_context_t g_mqtt_service = {0};
 static uint8_t mqtt_connect_task_stack[1024 * 4] ALIGN_32 IN_PSRAM;
+#if ENABLE_DEBUG_CLI
 static int mqtt_status_cmd(int argc, char* argv[]);
+#endif
 static void auto_subscribe_topics(void);
 static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data);
 static void mqtt_connect_task(void *argument);
@@ -2741,6 +2743,7 @@ aicam_bool_t mqtt_service_is_initialized(void)
 
 /* ==================== CLI Commands ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief CLI command: mqtt status
  */
@@ -3260,6 +3263,7 @@ static int mqtt_cmd(int argc, char* argv[])
         return -1;
     }
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /* ==================== Image Upload with AI Results ==================== */
 
@@ -4329,6 +4333,7 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
 
 /* ==================== CLI Command Registration ==================== */
 
+#if ENABLE_DEBUG_CLI
 debug_cmd_reg_t mqtt_cmd_table[] = {
     {"mq", "MQTT service management and testing.", mqtt_cmd},
 };
@@ -4337,6 +4342,9 @@ void mqtt_cmd_register(void)
 {
     debug_cmdline_register(mqtt_cmd_table, sizeof(mqtt_cmd_table) / sizeof(mqtt_cmd_table[0]));
 }
+#else
+void mqtt_cmd_register(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 
 /**
  * @brief MQTT connection task - monitors STA connection and triggers MQTT connect

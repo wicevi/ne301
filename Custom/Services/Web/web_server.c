@@ -11,7 +11,9 @@
 #include "aicam_error.h"
 #include "cmsis_os2.h"
 #include "web_assets.h"
+#if ENABLE_TEST_MODULES
 #include "usbh_uvc_test.h"
+#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -551,6 +553,7 @@ aicam_result_t api_response_error_data(http_handler_context_t* ctx,
 }
 
 
+#if ENABLE_TEST_MODULES
 /* ==================== UVC live preview (test endpoints) ====================
  * /uvc.jpg  - latest frame snapshot
  * /uvc.mjpg - multipart/x-mixed-replace MJPEG stream (browser <img>/tab).
@@ -667,6 +670,7 @@ static void uvc_strm_poll(struct mg_connection *c)
         return;
     }
 }
+#endif /* ENABLE_TEST_MODULES */
 
 /* Keep-alive idle reaper helpers live above http_server_init */
  static void web_server_event_handler(struct mg_connection *c, int ev, void *ev_data)
@@ -764,7 +768,9 @@ static void uvc_strm_poll(struct mg_connection *c)
     } else if (ev == MG_EV_CLOSE) {
         WEB_LOG("[CONN] close  id=%lu", (unsigned long) c->id);
         web_conn_forget(c);
+#if ENABLE_TEST_MODULES
         uvc_strm_del(c);
+#endif
     } else if (ev == MG_EV_POLL && !c->is_listening) {
         uint32_t now = osKernelGetTickCount();
         for (int i = 0; i < WEB_CONN_TRACK_MAX; i++) {
@@ -776,7 +782,9 @@ static void uvc_strm_poll(struct mg_connection *c)
                 break;
             }
         }
+#if ENABLE_TEST_MODULES
         uvc_strm_poll(c);
+#endif
     }
 
     if (ev == MG_EV_HTTP_MSG) {
@@ -867,6 +875,7 @@ static aicam_result_t web_server_handle_request(struct mg_connection *c, struct 
 
     WEB_LOG("[REQ] %s %s from %s", ctx.request.method, ctx.request.uri, ctx.request.client_ip);
 
+#if ENABLE_TEST_MODULES
     /* UVC live preview test endpoints (no auth; LAN test feature) */
     if (strcmp(ctx.request.method, "GET") == 0 && strcmp(ctx.request.uri, "/uvc.jpg") == 0) {
         /* publishing is watcher-gated: become a watcher and let one frame
@@ -909,6 +918,7 @@ static aicam_result_t web_server_handle_request(struct mg_connection *c, struct 
         mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=uvcb\r\nCache-Control: no-store\r\nPragma: no-cache\r\n\r\n");
         return AICAM_OK;
     }
+#endif /* ENABLE_TEST_MODULES */
 
     /* Validate request */
     result = web_server_validate_request(&ctx);

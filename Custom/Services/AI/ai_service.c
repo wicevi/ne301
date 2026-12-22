@@ -14,7 +14,6 @@
 #include "ai_draw_service.h"
 #include <string.h>
 #include <stdio.h>
-#include "buffer_mgr.h"
 #include "mem_map.h"
 #include "json_config_mgr.h"
 #include "video_camera_node.h"

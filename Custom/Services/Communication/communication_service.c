@@ -5906,6 +5906,7 @@ aicam_result_t communication_save_config_to_nvs(void)
 
 /* ==================== CLI Commands ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief CLI command: comm status
  */
@@ -7100,6 +7101,7 @@ static int comm_cmd(int argc, char* argv[])
         return -1;
     }
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /* ==================== Known Network Management ==================== */
 
@@ -7281,6 +7283,7 @@ static void on_wifi_sta_ready(const char *if_name, aicam_result_t result)
 
 /* ==================== CLI Command Registration ==================== */
 
+#if ENABLE_DEBUG_CLI
 debug_cmd_reg_t comm_cmd_table[] = {
     {"comm", "Communication service management.", comm_cmd},
 };
@@ -7289,4 +7292,7 @@ void comm_cmd_register(void)
 {
     debug_cmdline_register(comm_cmd_table, sizeof(comm_cmd_table) / sizeof(comm_cmd_table[0]));
 }
+#else
+void comm_cmd_register(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 

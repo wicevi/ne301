@@ -426,6 +426,7 @@ bool hal_mem_is_initialized(void)
 }
 
 /* Command handler for slab memory pool testing */
+#if ENABLE_DEBUG_CLI
 static int hal_mem_slab_cmd(int argc, char *argv[])
 {
     if (argc < 2) {
@@ -480,6 +481,7 @@ static void hal_mem_cmd_register(void)
 {
     debug_cmdline_register(mem_cmd_table, sizeof(mem_cmd_table) / sizeof(mem_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /* Device operations for slab memory module */
 static int hal_mem_module_ioctl(void *priv, unsigned int cmd, unsigned char *ubuf, unsigned long arg)
@@ -564,7 +566,9 @@ void hal_mem_register(void)
     dev->priv_data = &g_mem_module;
 
     device_register(g_mem_module.dev);
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback("mpool", hal_mem_cmd_register);
+#endif
 
     // printf("Memory module registered\r\n");
 }

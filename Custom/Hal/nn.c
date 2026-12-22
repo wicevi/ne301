@@ -1652,6 +1652,7 @@ int nn_encode_ai_result_cbor(const nn_result_t* ai_result, uint8_t* buf, size_t 
 
 /* ==================== command processing function ==================== */
 
+#if ENABLE_DEBUG_CLI
 static int nn_cmd(int argc, char *argv[])
 {
     if (argc < 3) {
@@ -1788,6 +1789,7 @@ static void nn_cmd_register(void)
 {
     debug_cmdline_register(nn_cmd_table, sizeof(nn_cmd_table) / sizeof(nn_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /* ==================== public API function implementation ==================== */
 
@@ -1814,7 +1816,9 @@ void nn_register(void)
     device_register(dev);
 
     // register command
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback(NN_DEVICE_NAME, nn_cmd_register);
+#endif
 
     LOG_DRV_INFO("NN module registered successfully\r\r\n");
 }

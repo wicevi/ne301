@@ -516,6 +516,7 @@ aicam_result_t web_server_ap_sleep_timer_update(uint32_t sleep_timeout);
   */
  #define ASSET_BIN_MAGIC 0x12345678
  
+#if ENABLE_TEST_MODULES
  /* UVC web-preview runtime tuning + stats (test feature) */
 typedef struct {
     uint32_t interval_ms;   /* current throttle (0 = send every new frame) */
@@ -528,6 +529,7 @@ typedef struct {
 
 void web_server_uvc_preview_set_fps(uint32_t fps);
 void web_server_uvc_preview_get_stats(uvc_preview_stats_t *out);
+#endif /* ENABLE_TEST_MODULES */
 
 #ifdef __cplusplus
  }

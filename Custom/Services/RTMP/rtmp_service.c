@@ -1382,6 +1382,7 @@ aicam_bool_t rtmp_service_is_running(void)
 
 /* ==================== CLI Commands ==================== */
 
+#if ENABLE_DEBUG_CLI
 static int rtmp_status_cmd(int argc, char *argv[])
 {
     (void)argc;
@@ -1458,8 +1459,6 @@ static int rtmp_set_url_cmd(int argc, char *argv[])
     return 0;
 }
 
-#include "debug.h"
-
 static debug_cmd_reg_t rtmp_cmd_table[] = {
     {"rtmp_status", "Show RTMP service status", rtmp_status_cmd},
     {"rtmp_go", "Start RTMP stream: rtmp_go [url] [key]", rtmp_start_cmd},
@@ -1473,4 +1472,7 @@ void rtmp_cmd_register(void)
                            sizeof(rtmp_cmd_table) / sizeof(rtmp_cmd_table[0]));
     LOG_SVC_INFO("RTMP CLI commands registered (Video Hub mode)");
 }
+#else
+void rtmp_cmd_register(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 

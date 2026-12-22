@@ -86,9 +86,11 @@ typedef struct {
 
 /* Kept in .bss so IWDG_IRQHandler uses minimal MSP stack. */
 static wdg_crash_record_t s_ewi_snap;
+#if ENABLE_DEBUG_CLI
 static wdg_crash_record_t s_last_snap;
 static uint8_t            s_last_snap_valid = 0;
 static const char        *s_last_snap_tag = "WDG_DUMP";
+#endif
 static wdg_run_track_t    s_run_track[WDG_RUN_TRACK_MAX];
 static uint32_t           s_run_track_count = 0;
 static volatile uint32_t  s_last_feed_tick_ms = 0;
@@ -417,13 +419,16 @@ void wdg_dump_last_reset_info(void)
         return;
     }
 
+#if ENABLE_DEBUG_CLI
     s_last_snap = rec;
     s_last_snap_valid = 1u;
     s_last_snap_tag = "WDG_DUMP";
+#endif
     wdg_print_record(&rec, "WDG_DUMP", 0);
     wdg_clear_bkpsram_record();
 }
 
+#if ENABLE_DEBUG_CLI
 static int wdg_cmd(int argc, char* argv[])
 {
     if (argc < 2) {
@@ -471,6 +476,7 @@ static void wdg_cmd_register(void)
 {
     debug_cmdline_register(wdg_cmd_table, sizeof(wdg_cmd_table) / sizeof(wdg_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static void wdgProcess(void *argument)
 {
@@ -494,9 +500,11 @@ static void wdgProcess(void *argument)
         #endif
             if (s_ewi_fired) {
                 s_ewi_fired = 0u;
+#if ENABLE_DEBUG_CLI
                 s_last_snap = s_ewi_snap;
                 s_last_snap_valid = 1u;
                 s_last_snap_tag = "WDG_NEAR_RST";
+#endif
                 wdg_print_record(&s_ewi_snap, "WDG_NEAR_RST", 0);
                 wdg_clear_bkpsram_record();
             }
@@ -549,7 +557,9 @@ void wdg_register(void)
 
     device_register(g_wdg.dev);
 
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback(WDG_DEVICE_NAME, wdg_cmd_register);
+#endif
 }
 
 void wdg_task_change_priority(osPriority_t priority)

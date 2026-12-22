@@ -132,7 +132,7 @@ void verify_fsbl_version(const char *version)
     }
 
     unsigned int parsed_ver[4] = {0};
-    char fsbl_version[16] = {0};
+    char fsbl_version[24] = {0};
 
     ota_version_to_string(
         g_sys_state.slot[FIRMWARE_FSBL][SLOT_A].version,

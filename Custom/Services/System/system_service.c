@@ -20,7 +20,6 @@
 #include <stdlib.h>
 #include <time.h>
 #include "ai_service.h"
-#include "device_service.h"
 #include "service_init.h"
 #include "sl_net_netif.h"
 #include "communication_service.h"
@@ -28,7 +27,6 @@
 #include "web_service.h"
 #include "ai_draw_service.h"
 #include "nn.h"
-#include "drtc.h"
 #include "quick_snapshot.h"
 #include "cJSON.h"
 #include "webhook_service.h"
@@ -184,10 +182,10 @@ static const system_capture_request_t g_capture_defaults = {
      if (!config) return AICAM_ERROR_INVALID_PARAM;
      
      // Try to load from NVS
-     power_mode_config_t* power_config = NULL;
-     aicam_result_t result = json_config_get_power_mode_config(power_config);
+     power_mode_config_t power_config = {0};
+     aicam_result_t result = json_config_get_power_mode_config(&power_config);
      if (result == AICAM_OK) {
-         memcpy(config, power_config, sizeof(power_mode_config_t));
+         memcpy(config, &power_config, sizeof(power_mode_config_t));
          LOG_SVC_INFO("Power mode configuration loaded from NVS: current=%u, default=%u", 
                       config->current_mode, config->default_mode);
          return AICAM_OK;
@@ -4644,6 +4642,7 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     return upload_result;
 }
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief PIR status command: Show PIR sensor status and configuration
  * @param argc Argument count
@@ -4989,4 +4988,7 @@ void system_service_pir_debug_register_commands(void)
     
     LOG_SVC_INFO("PIR debug commands registered");
 }
+#else
+void system_service_pir_debug_register_commands(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 

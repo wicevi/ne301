@@ -1456,6 +1456,7 @@ aicam_result_t websocket_stream_server_unsubscribe_hub(void)
 
 /* ==================== WebSocket Status Command ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief Display WebSocket stream server status
  */
@@ -1582,3 +1583,6 @@ void websocket_stream_server_register_commands(void)
     debug_register_commands(websocket_stream_cmd_table, 
                             sizeof(websocket_stream_cmd_table) / sizeof(websocket_stream_cmd_table[0]));
 }
+#else
+void websocket_stream_server_register_commands(void) {}
+#endif /* ENABLE_DEBUG_CLI */

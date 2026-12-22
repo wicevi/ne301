@@ -2009,6 +2009,7 @@ static int camera_deinit(void *priv)
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 /* ==================== Camera Diagnostic (CLI: camdiag) ==================== */
 static int s_diag_last_frame_id = -1;
 
@@ -2094,6 +2095,7 @@ static void camera_cmd_register(void)
     };
     debug_cmdline_register(camera_cmd_table, sizeof(camera_cmd_table) / sizeof(camera_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 int camera_register(void)
 {
@@ -2123,7 +2125,9 @@ int camera_register(void)
         return AICAM_ERROR;
     }
     /* Defer command registration to driver_cmd_register_all (runs after debug is ready). */
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback("camera", camera_cmd_register);
+#endif
     return AICAM_OK;
 }
 

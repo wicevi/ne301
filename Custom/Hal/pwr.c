@@ -562,6 +562,7 @@ static void power_manager_print_all_states(PowerManager *manager)
     osMutexRelease(manager->lock);
 }
 
+#if ENABLE_DEBUG_CLI
 static int pwr_cmd(int argc, char* argv[]) 
 {
     if (argc < 2) {
@@ -613,6 +614,7 @@ static void pwr_cmd_register(void)
 {
     debug_cmdline_register(pwr_cmd_table, sizeof(pwr_cmd_table) / sizeof(pwr_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 void pwr_register(void)
 {
@@ -627,7 +629,8 @@ void pwr_register(void)
     dev->priv_data = &g_pwr;
 
     device_register(g_pwr.dev);
-    
-    
+
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback(PWR_DEVICE_NAME, pwr_cmd_register);
+#endif
 }

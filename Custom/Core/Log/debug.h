@@ -18,7 +18,6 @@
 #include "generic_cmdline.h"
 #include "dev_manager.h"
 #include "generic_utils.h"
-#include "generic_ymodem.h"
 #include "mem.h"
 
 #ifdef __cplusplus
@@ -66,7 +65,6 @@ typedef enum {
  */
 typedef enum {
     DEBUG_MODE_COMMAND = 0,             // Command line mode
-    DEBUG_MODE_YMODEM = 1,              // YModem transfer mode
     DEBUG_MODE_DISABLED = 2             // Debug disabled
 } debug_mode_e;
 
@@ -112,12 +110,9 @@ typedef struct {
     osMutexId_t log_mutex;              // Log mutex
     osSemaphoreId_t semaphore;          // Synchronization semaphore
     osThreadId_t debug_task;            // Debug task handle
-    osThreadId_t ymodem_task;           // YModem task handle
     
     // UART buffers
     uint8_t uart_rx_byte;               // Single byte buffer for IT mode
-    uint8_t *uart_dma_buffer;           // DMA buffer for YModem mode
-    GenericQueue dma_queue;             // DMA data queue
     
     // Statistics
     debug_stats_t stats;                // Debug system statistics

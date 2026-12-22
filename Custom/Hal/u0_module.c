@@ -11,7 +11,9 @@
 #include "drtc.h"
 
 static uint32_t g_key_value = 1, g_pir_value = 0, g_power_status = PWR_DEFAULT_SWITCH_BITS, g_wakeup_flag = 0;
+#if ENABLE_DEBUG_CLI
 static uint8_t pir_is_inited = 0;
+#endif
 typedef struct {
     uint32_t type;
     uint32_t value;
@@ -279,7 +281,9 @@ int u0_module_get_wakeup_flag(uint32_t *wakeup_flag)
     if (ret != MS_BR_OK) return ret;
 
     g_wakeup_flag = *wakeup_flag;
+#if ENABLE_DEBUG_CLI
     if (g_wakeup_flag & (PWR_WAKEUP_FLAG_PIR_RISING | PWR_WAKEUP_FLAG_PIR_FALLING)) pir_is_inited = 1;
+#endif
 
     return ret;
 }
@@ -494,6 +498,7 @@ void u0_module_callback_process(void)
     }
 }
 
+#if ENABLE_DEBUG_CLI
 void u0_module_test_pir_value_change_cb(uint32_t pir_value)
 {
     LOG_SIMPLE("pir value change: %d", pir_value);
@@ -789,6 +794,7 @@ static void u0_module_cmd_register(void)
 {
     debug_cmdline_register(u0_module_cmd_table, sizeof(u0_module_cmd_table) / sizeof(u0_module_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 void u0_module_register(void)
 {
@@ -817,6 +823,8 @@ void u0_module_register(void)
     // HAL_UART_Receive_IT(&huart9, &u9_rx_res, 1);
     u9_rx_state = HAL_UARTEx_ReceiveToIdle_IT(&huart9, u9_rx_buf, U9_MAX_RECV_LEN);
     osThreadNew(ms_bridging_polling_task, NULL, &ms_bd_task_attributes);
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback("u0_tool", u0_module_cmd_register);
+#endif
 }
 
