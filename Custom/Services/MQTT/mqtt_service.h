@@ -651,7 +651,7 @@ typedef struct {
             size_t config_json_len;
         } config_update;
         struct {
-            char url[512];              ///< Firmware download URL
+            char url[1024];             ///< Firmware download URL
             char firmware_type[16];     ///< app|web|fsbl|wifi|ai_1|ai_2
             char version[32];           ///< Optional expected firmware version
         } ota_update;

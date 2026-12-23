@@ -56,7 +56,9 @@
 #define REMOTE_CMD_CFG_WAIT_MS   30000u
 #define REMOTE_CMD_CAP_WAIT_MS   90000u
 #define REMOTE_CMD_OTA_WAIT_MS   (5u * 60u * 1000u)
-#define REMOTE_CMD_OTA_URL_MAX   512
+#define REMOTE_CMD_OTA_URL_MAX   1024
+#define REMOTE_CMD_OTA_REDIRECT_URL_MAX 2048u
+#define REMOTE_CMD_OTA_MAX_REDIRECTS 5u
 #define REMOTE_CMD_READ_CHUNK    4096
 #define REMOTE_CMD_OTA_HTTP_TRIES 3u
 #define REMOTE_CMD_OTA_RETRY_DELAY_MS 2000u
@@ -2001,55 +2003,166 @@ static aicam_result_t remote_cmd_do_reboot(remote_job_t *job)
     return AICAM_OK;
 }
 
+static aicam_bool_t remote_cmd_ota_resolve_redirect(const char *base_url,
+                                                    const char *location,
+                                                    char *out_url,
+                                                    size_t out_cap,
+                                                    const char **fail_msg)
+{
+    if (!base_url || !location || !location[0] || !out_url || out_cap < 16) {
+        if (fail_msg) *fail_msg = "redirect missing location";
+        return AICAM_FALSE;
+    }
+
+    aicam_bool_t base_https = (strncmp(base_url, "https://", 8) == 0) ? AICAM_TRUE : AICAM_FALSE;
+
+    if (strncmp(location, "https://", 8) == 0 || strncmp(location, "http://", 7) == 0) {
+        if (base_https && strncmp(location, "http://", 7) == 0) {
+            if (fail_msg) *fail_msg = "refused https to http redirect";
+            return AICAM_FALSE;
+        }
+        size_t len = strlen(location);
+        if (len >= out_cap) {
+            if (fail_msg) *fail_msg = "redirect url too long";
+            return AICAM_FALSE;
+        }
+        memcpy(out_url, location, len + 1);
+        return AICAM_TRUE;
+    }
+
+    if (strncmp(location, "//", 2) == 0) {
+        const char *scheme = base_https ? "https:" : "http:";
+        int n = snprintf(out_url, out_cap, "%s%s", scheme, location);
+        if (n <= 0 || (size_t)n >= out_cap) {
+            if (fail_msg) *fail_msg = "redirect url too long";
+            return AICAM_FALSE;
+        }
+        return AICAM_TRUE;
+    }
+
+    if (location[0] == '/') {
+        const char *scheme_end = strstr(base_url, "://");
+        if (!scheme_end) {
+            if (fail_msg) *fail_msg = "invalid base url";
+            return AICAM_FALSE;
+        }
+        const char *authority_end = strchr(scheme_end + 3, '/');
+        size_t origin_len = authority_end ? (size_t)(authority_end - base_url) : strlen(base_url);
+        size_t loc_len = strlen(location);
+        if (origin_len + loc_len >= out_cap) {
+            if (fail_msg) *fail_msg = "redirect url too long";
+            return AICAM_FALSE;
+        }
+        memcpy(out_url, base_url, origin_len);
+        memcpy(out_url + origin_len, location, loc_len + 1);
+        return AICAM_TRUE;
+    }
+
+    if (fail_msg) *fail_msg = "unsupported redirect location";
+    return AICAM_FALSE;
+}
+
 static http_client_handle_t remote_cmd_ota_http_open(const char *url, const char **fail_msg,
                                                     aicam_result_t *fail_code)
 {
     static network_tls_config_t s_ota_tls_cfg;
-    const network_tls_config_t *tls_ptr = NULL;
-    if (url && strncmp(url, "https://", 8) == 0) {
-        memset(&s_ota_tls_cfg, 0, sizeof(s_ota_tls_cfg));
-        s_ota_tls_cfg.ca_data = (char *)webhook_service_get_builtin_ca_bundle();
-        s_ota_tls_cfg.ca_len = 0;
-        s_ota_tls_cfg.is_verify_hostname = 0;
-        tls_ptr = &s_ota_tls_cfg;
-    }
-    http_client_config_t hc = {
-        .url = url,
-        .method = HTTP_METHOD_GET,
-        .timeout_ms = REMOTE_CMD_OTA_HTTP_TIMEOUT_MS,
-        .buffer_size = REMOTE_CMD_READ_CHUNK,
-        .tls_config = tls_ptr
-    };
     if (fail_code) {
         *fail_code = AICAM_ERROR_NETWORK;
     }
-    http_client_handle_t client = http_client_init(&hc);
-    if (!client) {
-        if (fail_msg) {
-            *fail_msg = "http client init failed";
-        }
+    if (!url || !url[0] || strlen(url) >= REMOTE_CMD_OTA_REDIRECT_URL_MAX) {
+        if (fail_msg) *fail_msg = "invalid ota url";
+        if (fail_code) *fail_code = AICAM_ERROR_INVALID_PARAM;
         return NULL;
     }
-    if (http_client_perform(client) != 0) {
-        http_client_cleanup(client);
-        if (fail_msg) {
-            *fail_msg = "http perform failed";
-        }
+
+    char *cur_url = (char *)buffer_calloc(1, REMOTE_CMD_OTA_REDIRECT_URL_MAX);
+    char *next_url = (char *)buffer_calloc(1, REMOTE_CMD_OTA_REDIRECT_URL_MAX);
+    if (!cur_url || !next_url) {
+        buffer_free(cur_url);
+        buffer_free(next_url);
+        if (fail_msg) *fail_msg = "oom for ota url";
+        if (fail_code) *fail_code = AICAM_ERROR_NO_MEMORY;
         return NULL;
     }
-    int status = http_client_get_status_code(client);
-    if (status < 200 || status >= 300) {
-        http_client_cleanup(client);
-        if (fail_msg) {
-            *fail_msg = "http status not 2xx";
+    strncpy(cur_url, url, REMOTE_CMD_OTA_REDIRECT_URL_MAX - 1);
+
+    for (uint32_t hop = 0; hop <= REMOTE_CMD_OTA_MAX_REDIRECTS; hop++) {
+        const network_tls_config_t *tls_ptr = NULL;
+        if (strncmp(cur_url, "https://", 8) == 0) {
+            memset(&s_ota_tls_cfg, 0, sizeof(s_ota_tls_cfg));
+            s_ota_tls_cfg.ca_data = (char *)webhook_service_get_builtin_ca_bundle();
+            s_ota_tls_cfg.ca_len = 0;
+            s_ota_tls_cfg.is_verify_hostname = 0;
+            tls_ptr = &s_ota_tls_cfg;
         }
+        http_client_config_t hc = {
+            .url = cur_url,
+            .method = HTTP_METHOD_GET,
+            .timeout_ms = REMOTE_CMD_OTA_HTTP_TIMEOUT_MS,
+            .buffer_size = REMOTE_CMD_READ_CHUNK,
+            .tls_config = tls_ptr
+        };
+        http_client_handle_t client = http_client_init(&hc);
+        if (!client) {
+            if (fail_msg) *fail_msg = "http client init failed";
+            buffer_free(cur_url);
+            buffer_free(next_url);
+            return NULL;
+        }
+        if (http_client_perform(client) != 0) {
+            http_client_cleanup(client);
+            if (fail_msg) *fail_msg = "http perform failed";
+            buffer_free(cur_url);
+            buffer_free(next_url);
+            return NULL;
+        }
+        int status = http_client_get_status_code(client);
+        if (status >= 200 && status < 300) {
+            buffer_free(cur_url);
+            buffer_free(next_url);
+            return client;
+        }
+        if (status == 301 || status == 302 || status == 303 ||
+            status == 307 || status == 308) {
+            const char *loc = http_client_get_location(client);
+            if (hop >= REMOTE_CMD_OTA_MAX_REDIRECTS) {
+                http_client_cleanup(client);
+                if (fail_msg) *fail_msg = "too many redirects";
+                if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
+                buffer_free(cur_url);
+                buffer_free(next_url);
+                return NULL;
+            }
+            if (!remote_cmd_ota_resolve_redirect(cur_url, loc, next_url,
+                                                 REMOTE_CMD_OTA_REDIRECT_URL_MAX, fail_msg)) {
+                http_client_cleanup(client);
+                if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
+                buffer_free(cur_url);
+                buffer_free(next_url);
+                return NULL;
+            }
+            LOG_SVC_INFO("remote_cmd OTA redirect %d (hop %u/%u, loc_len=%u)",
+                         status, (unsigned)(hop + 1u), (unsigned)REMOTE_CMD_OTA_MAX_REDIRECTS,
+                         (unsigned)strlen(next_url));
+            http_client_cleanup(client);
+            memcpy(cur_url, next_url, REMOTE_CMD_OTA_REDIRECT_URL_MAX);
+            continue;
+        }
+
+        http_client_cleanup(client);
+        if (fail_msg) *fail_msg = "http status not 2xx";
         /* Deterministic HTTP errors (404/403/…) — do not retry. */
-        if (fail_code) {
-            *fail_code = AICAM_ERROR_NOT_FOUND;
-        }
+        if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
+        buffer_free(cur_url);
+        buffer_free(next_url);
         return NULL;
     }
-    return client;
+
+    buffer_free(cur_url);
+    buffer_free(next_url);
+    if (fail_msg) *fail_msg = "too many redirects";
+    if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
+    return NULL;
 }
 
 static aicam_result_t remote_cmd_ota_read_header(http_client_handle_t client,
