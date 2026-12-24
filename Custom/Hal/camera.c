@@ -257,6 +257,7 @@ void buffer_set_ready_isr(pipe_buffer_t *bufs, camera_dq_t *dq, pipe_buffer_t* b
     buf->owner_count = 0;
     buf->return_count = 0;
     buf->is_locked = 0;
+    buf->is_mutated = 0;
     buf->state = BUFFER_READY;
 }
 
@@ -267,10 +268,11 @@ void buffer_release_isr(pipe_buffer_t *buf, camera_dq_t *dq)
     buf->owner_count = 0;
     buf->return_count = 0;
     buf->is_locked = 0;
+    buf->is_mutated = 0;
     buf->state = BUFFER_IDLE;
 }
 
-pipe_buffer_t* buffer_get_latest_ready(pipe_buffer_t *bufs, int nb, camera_dq_t *dq)
+pipe_buffer_t* buffer_get_latest_ready(pipe_buffer_t *bufs, int nb, camera_dq_t *dq, bool clean_only)
 {
     osThreadId_t requester = osThreadGetId();
     pipe_buffer_t* latest = NULL;
@@ -278,7 +280,8 @@ pipe_buffer_t* buffer_get_latest_ready(pipe_buffer_t *bufs, int nb, camera_dq_t 
 
 
     for (int i = 0; i < nb; ++i) {
-        if (bufs[i].state >= BUFFER_READY && !bufs[i].is_locked) {
+        if (bufs[i].state >= BUFFER_READY && !bufs[i].is_locked &&
+            (!clean_only || !bufs[i].is_mutated)) {
             if (latest == NULL || bufs[i].frame_id > max_frame_id) {
                 latest = &bufs[i];
                 max_frame_id = bufs[i].frame_id;
@@ -1295,18 +1298,29 @@ static pipe_buffer_t *pipe_wait_for_ready_buffer(camera_t *camera,
                                                  pipe_params_t *pipe_param,
                                                  camera_dq_t *dq,
                                                  PIPE_STATE_E *pipe_state,
-                                                 osSemaphoreId_t sem)
+                                                 osSemaphoreId_t sem,
+                                                 bool clean_only,
+                                                 uint8_t *clean_waiters)
 {
-    pipe_buffer_t *buf = buffer_get_latest_ready(*pipe_buf_ptr, pipe_param->buffer_nb, dq);
+    pipe_buffer_t *buf = buffer_get_latest_ready(*pipe_buf_ptr, pipe_param->buffer_nb, dq, clean_only);
     if (buf != NULL) {
         return buf;
     }
 
     uint32_t timeout = CAMERA_BUFFER_TIMEOUT_MS;
+    if (clean_only && timeout < 120U) {
+        /* Allow up to ~3 frames so an in-flight mutated VENC frame on a
+         * 2-buffer pool finishes and the next frame arrives unmutated. */
+        timeout = 120U;
+    }
     if (camera->skip_frame_counter > 0 && pipe_param->fps > 0) {
         timeout += (camera->skip_frame_counter * 1000U / pipe_param->fps) + CAMERA_BUFFER_TIMEOUT_MS;
     }
     uint32_t t0 = HAL_GetTick();
+
+    if (clean_only && clean_waiters != NULL) {
+        (*clean_waiters)++;
+    }
 
     while (1) {
         uint32_t elapsed = HAL_GetTick() - t0;
@@ -1321,14 +1335,19 @@ static pipe_buffer_t *pipe_wait_for_ready_buffer(camera_t *camera,
         camera->mtx_isr = 1;
 
         if (*pipe_state != PIPE_START || *pipe_buf_ptr == NULL) {
-            return NULL;
+            buf = NULL;
+            break;
         }
-        buf = buffer_get_latest_ready(*pipe_buf_ptr, pipe_param->buffer_nb, dq);
+        buf = buffer_get_latest_ready(*pipe_buf_ptr, pipe_param->buffer_nb, dq, clean_only);
         if (buf != NULL || st != osOK) {
-            return buf;
+            break;
         }
     }
-    return NULL;
+
+    if (clean_only && clean_waiters != NULL && *clean_waiters > 0) {
+        (*clean_waiters)--;
+    }
+    return buf;
 }
 
 static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsigned long arg)
@@ -1502,7 +1521,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 break;
             }
             buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe1_buffer, &camera->pipe1_param,
-                                                &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1);
+                                                &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1,
+                                                (arg & CAM_GET_BUF_FLAG_CLEAN) != 0UL,
+                                                &camera->pipe1_clean_waiters);
             if (buffer != NULL) {
                 *((unsigned char **)ubuf) = buffer->data;
                 ret = camera->pipe1_param.width * camera->pipe1_param.height * camera->pipe1_param.bpp;
@@ -1525,7 +1546,8 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 }
             } else {
                 buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe2_buffer, &camera->pipe2_param,
-                                                    &camera->pipe2_dq, &camera->state.pipe2_state, camera->sem_pipe2);
+                                                    &camera->pipe2_dq, &camera->state.pipe2_state, camera->sem_pipe2,
+                                                    false, NULL);
                 if (buffer != NULL) {
                     *((unsigned char **)ubuf) = buffer->data;
                     ret = camera->pipe2_param.width * camera->pipe2_param.height * camera->pipe2_param.bpp;
@@ -1541,7 +1563,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 break;
             }
             buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe1_buffer, &camera->pipe1_param,
-                                                &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1);
+                                                &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1,
+                                                (arg & CAM_GET_BUF_FLAG_CLEAN) != 0UL,
+                                                &camera->pipe1_clean_waiters);
             if (buffer != NULL) {
                 camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;
                 result->buffer = buffer->data;
@@ -1570,7 +1594,8 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 }
             } else {
                 buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe2_buffer, &camera->pipe2_param,
-                                                    &camera->pipe2_dq, &camera->state.pipe2_state, camera->sem_pipe2);
+                                                    &camera->pipe2_dq, &camera->state.pipe2_state, camera->sem_pipe2,
+                                                    false, NULL);
                 if(buffer != NULL){
                     camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;
                     result->buffer = buffer->data;
@@ -1626,6 +1651,16 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_NOT_SUPPORTED;
                 break;
             }
+            if ((arg & CAM_LOCK_FLAG_YIELD_TO_CLEAN) != 0UL && camera->pipe1_clean_waiters > 0) {
+                /* A capture is waiting for an unmutated frame: skip preview
+                 * in-place drawing for this frame and wake the waiter so it
+                 * can share this clean buffer immediately (even on 2-buffer pools). */
+                if (camera->sem_pipe1 != NULL) {
+                    (void)osSemaphoreRelease(camera->sem_pipe1);
+                }
+                ret = AICAM_ERROR_BUSY;
+                break;
+            }
             ret = AICAM_ERROR_BUSY;
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
                 if (camera->pipe1_buffer[i].data == ubuf &&
@@ -1664,6 +1699,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
                 if (camera->pipe1_buffer[i].data == ubuf && camera->pipe1_buffer[i].is_locked == 1) {
                     camera->pipe1_buffer[i].is_locked = 0;
+                    if ((arg & CAM_UNLOCK_FLAG_MUTATED) != 0UL) {
+                        camera->pipe1_buffer[i].is_mutated = 1;
+                    }
                     ret = AICAM_OK;
                     break;
                 }

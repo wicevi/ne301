@@ -2912,7 +2912,7 @@ aicam_result_t device_service_camera_capture_ex(uint8_t **buffer, int *out_len,
     aicam_result_t buffer_result = AICAM_ERROR;
     for (uint32_t attempt = 0; attempt < 6; attempt++) {
         buffer_result = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID,
-                                     (uint8_t *)&buffer_with_id, 0);
+                                     (uint8_t *)&buffer_with_id, CAM_GET_BUF_FLAG_CLEAN);
         if (buffer_result == AICAM_OK && buffer_with_id.buffer != NULL && buffer_with_id.size > 0) {
             break;
         }
@@ -2926,7 +2926,8 @@ aicam_result_t device_service_camera_capture_ex(uint8_t **buffer, int *out_len,
         captured_frame_id = buffer_with_id.frame_id;
     } else {
         // Fallback to old method if WITH_FRAME_ID is not supported
-        fb_len = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER, (uint8_t *)&fb, 0);
+        fb_len = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER,
+                              (uint8_t *)&fb, CAM_GET_BUF_FLAG_CLEAN);
         if (fb_len <= 0 || fb == NULL)
         {
             LOG_SVC_WARN("Failed to get pipe1 buffer");
@@ -3039,7 +3040,8 @@ cleanup:
     // 6. clean up and release resources
     if (fb_locked && fb)
     {
-        device_ioctl(g_device_service.camera_device, CAM_CMD_UNLOCK_PIPE1_BUFFER, fb, 0);
+        device_ioctl(g_device_service.camera_device, CAM_CMD_UNLOCK_PIPE1_BUFFER, fb,
+                     (ai_jpeg_out && *ai_jpeg_out) ? CAM_UNLOCK_FLAG_MUTATED : 0UL);
         fb_locked = AICAM_FALSE;
     }
 
@@ -3354,7 +3356,7 @@ aicam_result_t device_service_camera_capture_fast_ex(uint8_t **buffer, int *out_
     uint32_t captured_frame_id = 0;
     camera_buffer_with_frame_id_t buffer_with_id = {0};
     aicam_result_t buffer_result = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID, 
-                                                 (uint8_t *)&buffer_with_id, 0);
+                                                 (uint8_t *)&buffer_with_id, CAM_GET_BUF_FLAG_CLEAN);
     if (buffer_result == AICAM_OK && buffer_with_id.buffer != NULL && buffer_with_id.size > 0) {
         fb = buffer_with_id.buffer;
         fb_len = buffer_with_id.size;
@@ -3362,7 +3364,7 @@ aicam_result_t device_service_camera_capture_fast_ex(uint8_t **buffer, int *out_
     } else {
         // Fallback to old method if WITH_FRAME_ID is not supported
         fb_len = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER, 
-                              (uint8_t *)&fb, 0);
+                              (uint8_t *)&fb, CAM_GET_BUF_FLAG_CLEAN);
         if (fb_len <= 0 || fb == NULL)
         {
             LOG_SVC_WARN("[FAST] Failed to get pipe1 buffer, fb_len:%d", fb_len);
@@ -3476,7 +3478,8 @@ cleanup:
     // 12. Clean up and release resources (same as device_service_camera_capture)
     if (fb_locked && fb)
     {
-        device_ioctl(g_device_service.camera_device, CAM_CMD_UNLOCK_PIPE1_BUFFER, fb, 0);
+        device_ioctl(g_device_service.camera_device, CAM_CMD_UNLOCK_PIPE1_BUFFER, fb,
+                     (ai_jpeg_out && *ai_jpeg_out) ? CAM_UNLOCK_FLAG_MUTATED : 0UL);
         fb_locked = AICAM_FALSE;
     }
 
