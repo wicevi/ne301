@@ -947,8 +947,11 @@ int CMW_CAMERA_PIPE_FrameEventCallback(uint32_t pipe)
 int CMW_CAMERA_PIPE_VsyncEventCallback(uint32_t pipe)
 {
   if (pipe == DCMIPP_PIPE1) {
+    g_camera.pipe1_vsync_count++;
     g_camera.current_frame_id++;
     app_main_pipe_vsync_event();
+  } else if (pipe == DCMIPP_PIPE2) {
+    g_camera.pipe2_vsync_count++;
   }
     
   return HAL_OK;
@@ -987,7 +990,9 @@ static int pipe_start_common(camera_t *camera, uint32_t pipe_id, pipe_buffer_t *
         return AICAM_ERROR_NOT_FOUND;
         
     if(*pipe_state == PIPE_STOP){
-        *pipe_buffer = hal_mem_alloc_fast(sizeof(pipe_buffer_t) * pipe_param->buffer_nb);
+        /* Zero-initialize so partial failure in pipe_buffer_acquire never
+         * causes pipe_buffer_release to free uninitialized garbage pointers. */
+        *pipe_buffer = hal_mem_calloc_fast(pipe_param->buffer_nb, sizeof(pipe_buffer_t));
         if(*pipe_buffer == NULL){
             return AICAM_ERROR_NO_MEMORY;
         }
@@ -1282,6 +1287,50 @@ static void cameraProcess(void *argument)
     osThreadExit();
 }
 
+/* Wait for a READY frame while releasing camera->mtx_id during the semaphore
+ * sleep so concurrent RETURN_PIPE1/2_BUFFER and other-pipe ioctls never stall
+ * behind a waiting consumer. */
+static pipe_buffer_t *pipe_wait_for_ready_buffer(camera_t *camera,
+                                                 pipe_buffer_t **pipe_buf_ptr,
+                                                 pipe_params_t *pipe_param,
+                                                 camera_dq_t *dq,
+                                                 PIPE_STATE_E *pipe_state,
+                                                 osSemaphoreId_t sem)
+{
+    pipe_buffer_t *buf = buffer_get_latest_ready(*pipe_buf_ptr, pipe_param->buffer_nb, dq);
+    if (buf != NULL) {
+        return buf;
+    }
+
+    uint32_t timeout = CAMERA_BUFFER_TIMEOUT_MS;
+    if (camera->skip_frame_counter > 0 && pipe_param->fps > 0) {
+        timeout += (camera->skip_frame_counter * 1000U / pipe_param->fps) + CAMERA_BUFFER_TIMEOUT_MS;
+    }
+    uint32_t t0 = HAL_GetTick();
+
+    while (1) {
+        uint32_t elapsed = HAL_GetTick() - t0;
+        if (elapsed >= timeout) {
+            break;
+        }
+        uint32_t remain = timeout - elapsed;
+        camera->mtx_isr = 0;
+        osMutexRelease(camera->mtx_id);
+        osStatus_t st = osSemaphoreAcquire(sem, remain);
+        osMutexAcquire(camera->mtx_id, osWaitForever);
+        camera->mtx_isr = 1;
+
+        if (*pipe_state != PIPE_START || *pipe_buf_ptr == NULL) {
+            return NULL;
+        }
+        buf = buffer_get_latest_ready(*pipe_buf_ptr, pipe_param->buffer_nb, dq);
+        if (buf != NULL || st != osOK) {
+            return buf;
+        }
+    }
+    return NULL;
+}
+
 static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsigned long arg)
 {
     camera_t *camera = (camera_t *)priv;
@@ -1452,16 +1501,8 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_NOT_SUPPORTED;
                 break;
             }
-            buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
-            if (buffer == NULL) {
-                // Wait for skip frames to complete plus normal buffer timeout
-                uint32_t timeout = CAMERA_BUFFER_TIMEOUT_MS;
-                if (camera->skip_frame_counter > 0) {
-                    timeout += (camera->skip_frame_counter * 1000 / camera->pipe1_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
-                }
-                osSemaphoreAcquire(camera->sem_pipe1, timeout);
-                buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
-            }
+            buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe1_buffer, &camera->pipe1_param,
+                                                &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1);
             if (buffer != NULL) {
                 *((unsigned char **)ubuf) = buffer->data;
                 ret = camera->pipe1_param.width * camera->pipe1_param.height * camera->pipe1_param.bpp;
@@ -1483,16 +1524,8 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                     ret = AICAM_ERROR_NOT_FOUND;
                 }
             } else {
-                buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
-                if (buffer == NULL) {
-                    // Wait for skip frames to complete plus normal buffer timeout
-                    uint32_t timeout = CAMERA_BUFFER_TIMEOUT_MS;
-                    if (camera->skip_frame_counter > 0) {
-                        timeout += (camera->skip_frame_counter * 1000 / camera->pipe2_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
-                    }
-                    osSemaphoreAcquire(camera->sem_pipe2, timeout);
-                    buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
-                }
+                buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe2_buffer, &camera->pipe2_param,
+                                                    &camera->pipe2_dq, &camera->state.pipe2_state, camera->sem_pipe2);
                 if (buffer != NULL) {
                     *((unsigned char **)ubuf) = buffer->data;
                     ret = camera->pipe2_param.width * camera->pipe2_param.height * camera->pipe2_param.bpp;
@@ -1507,16 +1540,8 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_NOT_SUPPORTED;
                 break;
             }
-            buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
-            if (buffer == NULL) {
-                // Wait for skip frames to complete plus normal buffer timeout
-                uint32_t timeout = CAMERA_BUFFER_TIMEOUT_MS;
-                if (camera->skip_frame_counter > 0) {
-                    timeout += (camera->skip_frame_counter * 1000 / camera->pipe1_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
-                }
-                osSemaphoreAcquire(camera->sem_pipe1, timeout);
-                buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
-            }
+            buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe1_buffer, &camera->pipe1_param,
+                                                &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1);
             if (buffer != NULL) {
                 camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;
                 result->buffer = buffer->data;
@@ -1544,16 +1569,8 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                     ret = AICAM_ERROR_NOT_FOUND;
                 }
             } else {
-                buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
-                if (buffer == NULL) {
-                    // Wait for skip frames to complete plus normal buffer timeout
-                    uint32_t timeout = CAMERA_BUFFER_TIMEOUT_MS;
-                    if (camera->skip_frame_counter > 0) {
-                        timeout += (camera->skip_frame_counter * 1000 / camera->pipe2_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
-                    }
-                    osSemaphoreAcquire(camera->sem_pipe2, timeout);
-                    buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
-                }
+                buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe2_buffer, &camera->pipe2_param,
+                                                    &camera->pipe2_dq, &camera->state.pipe2_state, camera->sem_pipe2);
                 if(buffer != NULL){
                     camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;
                     result->buffer = buffer->data;
@@ -1611,7 +1628,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             }
             ret = AICAM_ERROR_BUSY;
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
-                if (camera->pipe1_buffer[i].data == ubuf && camera->pipe1_buffer[i].owner_count == 1) {
+                if (camera->pipe1_buffer[i].data == ubuf &&
+                    camera->pipe1_buffer[i].state == BUFFER_IN_USE &&
+                    (camera->pipe1_buffer[i].owner_count - camera->pipe1_buffer[i].return_count) == 1) {
                     camera->pipe1_buffer[i].is_locked = 1;
                     ret = AICAM_OK;
                     break;
@@ -1626,7 +1645,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             }
             ret = AICAM_ERROR_BUSY;
             for (i = 0; i < camera->pipe2_param.buffer_nb; ++i) {
-                if (camera->pipe2_buffer[i].data == ubuf && camera->pipe2_buffer[i].owner_count == 1) {
+                if (camera->pipe2_buffer[i].data == ubuf &&
+                    camera->pipe2_buffer[i].state == BUFFER_IN_USE &&
+                    (camera->pipe2_buffer[i].owner_count - camera->pipe2_buffer[i].return_count) == 1) {
                     camera->pipe2_buffer[i].is_locked = 1;
                     ret = AICAM_OK;
                     break;
@@ -1707,6 +1728,16 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             ret = AICAM_ERROR_NOT_FOUND;
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
                 if (camera->pipe1_buffer[i].data == ubuf && camera->pipe1_buffer[i].state == BUFFER_IN_USE && camera->pipe1_buffer[i].owner_count == 1 && camera->pipe1_buffer[i].owner_list[0] == osThreadGetId()) {
+                    if (arg != 0UL) {
+                        /* Detach without allocating a replacement buffer (caller is
+                         * stopping the pipe immediately). Keep slot IN_USE + locked
+                         * so DCMIPP ISR never touches it before pipe_stop_common()
+                         * runs, and pipe_buffer_release() skips NULL data pointers. */
+                        camera->pipe1_buffer[i].data = NULL;
+                        camera->pipe1_buffer[i].is_locked = 1;
+                        ret = AICAM_OK;
+                        break;
+                    }
                     new_buffer = hal_mem_alloc_aligned(g_camera.pipe1_param.width * g_camera.pipe1_param.height * g_camera.pipe1_param.bpp, CAMERA_MEMORY_ALIGNMENT, MEM_LARGE);
                     if(new_buffer == NULL){
                         ret = AICAM_ERROR_OUT_OF_MEMORY;
@@ -1727,6 +1758,12 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             ret = AICAM_ERROR_NOT_FOUND;
             for (i = 0; i < camera->pipe2_param.buffer_nb; ++i) {
                 if (camera->pipe2_buffer[i].data == ubuf && camera->pipe2_buffer[i].state == BUFFER_IN_USE && camera->pipe2_buffer[i].owner_count == 1 && camera->pipe2_buffer[i].owner_list[0] == osThreadGetId()) {
+                    if (arg != 0UL) {
+                        camera->pipe2_buffer[i].data = NULL;
+                        camera->pipe2_buffer[i].is_locked = 1;
+                        ret = AICAM_OK;
+                        break;
+                    }
                     new_buffer = hal_mem_alloc_aligned(g_camera.pipe2_param.width * g_camera.pipe2_param.height * g_camera.pipe2_param.bpp, CAMERA_MEMORY_ALIGNMENT, MEM_LARGE);
                     if(new_buffer == NULL){
                         ret = AICAM_ERROR_OUT_OF_MEMORY;
@@ -2057,6 +2094,16 @@ static int camera_diag_cmd(int argc, char *argv[])
            (g_camera.state.pipe2_state == PIPE_START) ? "START" : "STOP");
     printf("current_frame_id=%d (delta=%d since last diag; >0 = frame IRQ alive)\r\n",
            g_camera.current_frame_id, delta);
+    printf("vsync: p1=%lu p2=%lu\r\n",
+           (unsigned long)g_camera.pipe1_vsync_count, (unsigned long)g_camera.pipe2_vsync_count);
+    {
+        uint8_t luma = 0;
+        uint32_t sfid = 0, exp = 0, gain = 0;
+        (void)camera_stats_get_luma(&luma, &sfid);
+        camera_ae_get_last(&exp, &gain);
+        printf("ISP AE: luma=%u stats_fid=%lu exp=%luus gain=%lumdb\r\n",
+               (unsigned)luma, (unsigned long)sfid, (unsigned long)exp, (unsigned long)gain);
+    }
     printf("skip_frame_counter=%d/%d\r\n",
            g_camera.skip_frame_counter, g_camera.startup_skip_frames);
     s_diag_last_frame_id = g_camera.current_frame_id;

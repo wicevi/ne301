@@ -198,6 +198,8 @@ typedef struct {
     int current_frame_id;
     int skip_frame_counter;
     int startup_skip_frames;        // Configurable frames to skip on startup
+    uint32_t pipe1_vsync_count;     // Diagnostic counter: PIPE1 VSYNC interrupts
+    uint32_t pipe2_vsync_count;     // Diagnostic counter: PIPE2 VSYNC interrupts
     osThreadId_t camera_processId;
     camera_state_t state;
     PowerHandle pwr_handle;
