@@ -243,6 +243,16 @@ static void uppercase(char *text)
     }
 }
 
+static bool has_prefix_ci(const char *text, const char *prefix)
+{
+    for (; *prefix != '\0'; text++, prefix++) {
+        if (tolower((unsigned char)*text) != tolower((unsigned char)*prefix)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ==================== device identity ====================
 
 /// @brief True for "<MODEL>-<6 hex digits>" with the model of this firmware.
@@ -966,7 +976,7 @@ static ct_prov_err_t validate_webhook(const cJSON *section, ct_prov_result_t *re
                      sizeof(g_plan.webhook.secret) - 1, result);
     if (err != CTPROV_OK) return err;
 
-    if (strncasecmp(g_plan.webhook.url, "http://", 7) != 0 && strncasecmp(g_plan.webhook.url, "https://", 8) != 0) {
+    if (!has_prefix_ci(g_plan.webhook.url, "http://") && !has_prefix_ci(g_plan.webhook.url, "https://")) {
         return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "webhook.url must be an http:// or https:// URI");
     }
     g_plan.sections |= SEC_WEBHOOK;
