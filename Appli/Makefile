@@ -246,6 +246,7 @@ C_SOURCES += ../Custom/Services/Communication/communication_service.c
 C_SOURCES += ../Custom/Services/Device/device_service.c
 C_SOURCES += ../Custom/Services/MQTT/mqtt_service.c
 C_SOURCES += ../Custom/Services/OTA/ota_service.c
+C_SOURCES += ../Custom/Services/OTA/ota_http_fetch.c
 C_SOURCES += ../Custom/Services/RTMP/rtmp_service.c
 C_SOURCES += ../Custom/Services/RTSP/rtsp_service.c
 C_SOURCES += ../Custom/Services/RTSP/rtsp_server.c
@@ -258,6 +259,7 @@ C_SOURCES += ../Custom/Services/BleProv/ct_prov_codec.c
 C_SOURCES += ../Custom/Services/BleProv/ct_prov_dispatch.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
 C_SOURCES += ../Custom/Services/RemoteCmd/remote_cmd.c
+C_SOURCES += ../Custom/Services/HttpOta/http_ota_service.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video
 
@@ -276,6 +278,7 @@ C_SOURCES += ../Custom/Services/Web/api/api_model_validation_module.c
 C_SOURCES += ../Custom/Services/Web/api/api_mqtt_module.c
 C_SOURCES += ../Custom/Services/Web/api/api_network_module.c
 C_SOURCES += ../Custom/Services/Web/api/api_ota_module.c
+C_SOURCES += ../Custom/Services/Web/api/api_http_ota_module.c
 C_SOURCES += ../Custom/Services/Web/api/api_rtmp_module.c
 C_SOURCES += ../Custom/Services/Web/api/api_rtsp_module.c
 C_SOURCES += ../Custom/Services/Web/api/api_webhook_module.c
@@ -834,6 +837,7 @@ C_INCLUDES += -I../Custom/Services/Webhook
 C_INCLUDES += -I../Custom/Services/BleProv
 C_INCLUDES += -I../Custom/Services/Upload
 C_INCLUDES += -I../Custom/Services/RemoteCmd
+C_INCLUDES += -I../Custom/Services/HttpOta
 
 # Drivers - HAL & CMSIS
 C_INCLUDES += -I../Drivers/STM32N6xx_HAL_Driver/Inc
